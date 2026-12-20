@@ -1,0 +1,387 @@
+import SwiftUI
+import AVKit
+
+func tr(_ en:String,_ ru:String) -> String {
+    UserDefaults.standard.bool(forKey:"ru") ? ru : en
+}
+
+@main struct SONIQ: App {
+    @StateObject var library = Library()
+    var body: some Scene {
+        Window("SONIQ",id:"main") {
+            Desktop(m:library)
+                .frame(minWidth:980,minHeight:620)
+                .preferredColorScheme(.dark)
+                .onAppear { library.restore() }
+        }
+        .defaultSize(width:1210,height:755)
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(after:.newItem) {
+                Button(tr("Import music…","Добавить музыку…")) { library.choose() }
+                    .keyboardShortcut("o").disabled(library.loading)
+            }
+        }
+    }
+}
+
+struct Routes:NSViewRepresentable {
+    func makeNSView(context:Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.isRoutePickerButtonBordered = false
+        picker.setRoutePickerButtonColor(.white,for:.normal)
+        picker.setRoutePickerButtonColor(.lightGray,for:.normalHighlighted)
+        return picker
+    }
+    func updateNSView(_ view:AVRoutePickerView, context:Context) {}
+}
+
+struct Cover: View {
+    let song:Song?
+    var body: some View {
+        Color(white:0.105).aspectRatio(1,contentMode:.fit).overlay {
+            if let img = song?.image { Image(nsImage:img).resizable().scaledToFill() }
+            else { Image(systemName:"waveform").font(.title2).foregroundStyle(.secondary) }
+        }.clipShape(RoundedRectangle(cornerRadius:12))
+    }
+}
+
+struct Place:Equatable {
+    var tab:Int
+    var key:String?
+}
+
+struct Desktop: View {
+    @ObservedObject var m:Library
+    @AppStorage("ru") var ru = false
+    @AppStorage("list") var list = false
+    @State var page = Place(tab:0)
+    @State var past = [Place]()
+    @State var future = [Place]()
+    @State var search = ""
+    @FocusState var focused:Bool
+    @State var sort = 0
+    @StateObject var output = Output()
+    @State var details:Song?
+    @AppStorage("showInspector") var showInspector = true
+    @State var immersive = false
+    @State var enteredFullScreen = false
+    @State var fullQueue = false
+    @State var creating = false
+    @State var name = ""
+    var labels:[String] {
+        ru ? ["Альбомы","Исполнители","Треки","Жанры","Избранное","Настройки"] : ["Albums","Artists","Tracks","Genres","Favorites","Settings"]
+    }
+    let symbols = ["opticaldisc","person","music.note","square.stack.3d.up","heart","gearshape"]
+    func go(_ p:Place) {
+        if p != page { past.append(page); future = []; page = p }
+        focused = false
+    }
+    func icon(_ symbol:String,_ action:@escaping ()->Void) -> some View {
+        Button(action:action) { Image(systemName:symbol).frame(width:22,height:24).contentShape(Rectangle()) }
+    }
+    func nav(_ tab:Int,_ playlist:String? = nil) -> some View {
+        let target = Place(tab:tab,key:playlist)
+        return Button { go(target) } label: {
+            HStack(spacing:11) {
+                Image(systemName:playlist == nil ? symbols[tab] : "music.note.list").frame(width:20)
+                Text(playlist ?? labels[tab]).lineLimit(1)
+                Spacer()
+            }.padding(.horizontal,10).frame(height:35).background(page.tab == tab && (playlist == nil || page.key == playlist) ? Color.white.opacity(0.15) : Color.clear,in:RoundedRectangle(cornerRadius:12)).contentShape(Rectangle())
+        }
+    }
+    var sidebar:some View {
+        VStack(alignment:.leading,spacing:4) {
+            Label("SONIQ",systemImage:"waveform").font(.system(size:20,weight:.bold)).padding(8)
+            HStack {
+                Image(systemName:"magnifyingglass")
+                TextField(tr("Search","Поиск"),text:$search).textFieldStyle(.plain).focused($focused)
+                if search.isEmpty { Button("⌘ F") { focused = true }.keyboardShortcut("f") }
+                else { Button("×") { search = "" } }
+            }.foregroundStyle(.secondary).padding(8).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:12)).padding(.vertical,10)
+            ScrollView {
+                VStack(alignment:.leading,spacing:2) {
+                    Text(tr("Library","Библиотека")).foregroundStyle(.secondary).font(.headline).padding(6)
+                    ForEach(0..<5,id:\.self) { nav($0) }
+                    HStack { Text(tr("Playlists","Плейлисты")).font(.headline); Spacer(); icon("plus"){ name = ""; creating = true } }.foregroundStyle(.secondary).padding(6).padding(.top,10)
+                    ForEach(m.data.lists.keys.sorted(),id:\.self) { key in
+                        nav(6,key).contextMenu {
+                            Button(tr("Delete playlist","Удалить плейлист"),role:.destructive) {
+                                m.data.lists.removeValue(forKey:key)
+                                go(Place(tab:0))
+                            }
+                        }
+                    }
+                }
+            }
+            nav(5)
+        }.padding(12).padding(.top,28).frame(width:202).background(LinearGradient(colors:[Color(white:0.085),Color(red:0.035,green:0.045,blue:0.065)],startPoint:.topLeading,endPoint:.bottomTrailing))
+    }
+    func group(_ s:Song)->String {
+        switch page.tab { case 1:return s.artist; case 3:return s.genre; default:return s.albumID }
+    }
+    func matching(_ items:[Song]) -> [Song] {
+        let query = search.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !query.isEmpty else { return items }
+        return items.filter { song in
+            [song.title,song.artist,song.album,song.albumArtist,song.genre].contains {
+                $0.localizedCaseInsensitiveContains(query)
+            }
+        }
+    }
+    var songs:[Song] {
+        if page.tab == 6 {
+            let map = Dictionary(uniqueKeysWithValues:m.tracks.map{($0.id,$0)})
+            return matching((m.data.lists[page.key ?? ""] ?? []).compactMap{map[$0]})
+        }
+        var result = m.tracks
+        if page.tab == 4 { result = result.filter{m.data.favorites.contains($0.id)} }
+        if let key = page.key { result = result.filter{group($0) == key} }
+        result = matching(result)
+        if sort == 1 { return result.sorted{$0.title.localizedStandardCompare($1.title) == .orderedAscending} }
+        if sort == 2 { return result.sorted{$0.artist.localizedStandardCompare($1.artist) == .orderedAscending} }
+        if page.tab == 0 && page.key != nil { return result.sorted{($0.disc,$0.number) < ($1.disc,$1.number)} }
+        return result
+    }
+    var grouped:Bool { page.key == nil && [0,1,3].contains(page.tab) }
+    func heart(_ song:Song)->some View {
+        icon(m.data.favorites.contains(song.id) ? "heart.fill":"heart"){ m.favorite(song) }
+    }
+    @ViewBuilder func actions(_ s:Song)->some View {
+        Button(tr("Track details","Сведения о треке")) { details = s }
+        Button(tr("Play","Слушать")) { m.play(songs,s) }
+        Button(tr("Toggle favorite","Избранное")) { m.favorite(s) }
+        Menu(tr("Add to playlist","В плейлист")) {
+            ForEach(m.data.lists.keys.sorted(),id:\.self) { key in
+                Button(key) { m.data.lists[key,default:[]].append(s.id) }.disabled(m.data.lists[key]?.contains(s.id) == true)
+            }
+            Button(tr("New playlist…","Новый плейлист…")) { pending = s.id; name = ""; creating = true }
+        }
+        if page.tab == 6, let key = page.key {
+            Button(tr("Remove from playlist","Убрать из плейлиста")) { m.data.lists[key]?.removeAll{$0 == s.id} }
+        }
+        Button(tr("Show in Finder","Показать в Finder")) { NSWorkspace.shared.activateFileViewerSelecting([s.url]) }
+    }
+    @State var pending:String?
+    func row(_ song:Song,_ action:@escaping () -> Void)->some View {
+        Button(action:action) {
+            HStack(spacing:10) {
+                Cover(song:song).frame(width:38,height:38)
+                VStack(alignment:.leading,spacing:3) {
+                    Text(song.title).fontWeight(.medium)
+                    Text(song.artist).foregroundStyle(.secondary).font(.caption)
+                }
+                Spacer()
+                if m.current?.id == song.id { Bars(playing:m.playing) }
+                Text(clock(song.duration)).font(.caption).foregroundStyle(.secondary)
+            }.lineLimit(1).contentShape(Rectangle())
+        }
+    }
+    func groups(_ items:[Song])->some View {
+        var seen = Set<String>()
+        var covers = items.reversed().filter{seen.insert(group($0)).inserted}
+        if sort != 0 { covers.sort { (page.tab == 0 ? (sort == 1 ? $0.album : $0.albumArtist) : group($0)).localizedStandardCompare(page.tab == 0 ? (sort == 1 ? $1.album : $1.albumArtist) : group($1)) == .orderedAscending } }
+        return LazyVGrid(columns:[GridItem(.adaptive(minimum:list ? 350 : 137),spacing:14)],alignment:.leading,spacing:20) {
+            ForEach(covers) { s in
+                Button { go(Place(tab:page.tab,key:group(s))) } label: {
+                    let layout = list ? AnyLayout(HStackLayout()) : AnyLayout(VStackLayout(alignment:.leading,spacing:7))
+                    layout {
+                        Cover(song:s).frame(width:list ? 56:nil)
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(page.tab == 0 ? s.album : group(s)).fontWeight(.semibold).lineLimit(2)
+                            if page.tab == 0 { Text(s.albumArtist).foregroundStyle(.secondary).lineLimit(1) }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.contentShape(Rectangle())
+                }
+            }
+        }
+    }
+    var center:some View {
+        let items = grouped ? matching(m.tracks) : songs
+        let title = page.key?.components(separatedBy:"\n").first ?? labels[page.tab]
+        return VStack(spacing:18) {
+            HStack {
+                icon("chevron.left"){ if let p = past.popLast() { future.append(page); page = p; focused = false } }.disabled(past.isEmpty)
+                icon("chevron.right"){ if let p = future.popLast() { past.append(page); page = p; focused = false } }.disabled(future.isEmpty)
+                Spacer()
+                if m.loading { ProgressView().controlSize(.small) }
+                icon("sidebar.right") {
+                    withAnimation(.easeInOut(duration:0.2)) { showInspector.toggle() }
+                }.help(showInspector ? tr("Hide sidebar","Скрыть панель") : tr("Show sidebar","Показать панель"))
+                icon("folder.badge.plus"){ m.choose() }.disabled(m.loading).help(tr("Import music","Добавить музыку"))
+            }
+            HStack {
+                Text(page.tab == 0 && page.key != nil ? items.first?.album ?? title : title).font(.system(size:30,weight:.bold)).lineLimit(1)
+                Spacer()
+                if page.tab != 5 && page.tab != 6 {
+                    Choices(labels:[grouped ? tr("Date added","По дате добавления") : tr("Default","По умолчанию"),tr("Title","Название"),tr("Artist","Исполнитель")],selection:$sort,compact:grouped)
+                }
+                if grouped { Tabs(second:$list) }
+            }
+            if page.tab == 5 {
+                Sources(library:m,ru:$ru)
+            } else if items.isEmpty {
+                Spacer()
+                if m.tracks.isEmpty {
+                    Image(systemName:"waveform").font(.system(size:50)).padding()
+                    Button(tr("Import music…","Добавить музыку…")) { m.choose() }.buttonStyle(Tile()).disabled(m.loading)
+                    Text(tr("Select files or a folder","Выберите файлы или папку")).foregroundStyle(.secondary)
+                } else { Text(tr("No tracks","Нет треков")).foregroundStyle(.secondary) }
+                Spacer()
+            } else {
+                ScrollView {
+                    if grouped { groups(items) }
+                    else {
+                        LazyVStack(spacing:10) {
+                            ForEach(items) { s in
+                                HStack { row(s){m.play(items,s)}; heart(s); Menu { actions(s) } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize() }.contextMenu { actions(s) }
+                                Divider()
+                            }
+                        }.padding(.trailing,20)
+                    }
+                }.id(page.key ?? title)
+            }
+        }.padding(22).frame(maxWidth:.infinity,maxHeight:.infinity).background(.black)
+    }
+    var right:some View {
+        VStack(alignment:.leading,spacing:13) {
+            Tabs(second:$fullQueue,titles:[tr("Now playing","Сейчас играет"),tr("Queue","Очередь")])
+            if !fullQueue {
+                Button(action:expand) {
+                    Cover(song:m.current).id(m.current?.id).transition(.opacity)
+                        .overlay(alignment:.bottomTrailing) {
+                            if m.current != nil {
+                                Image(systemName:"arrow.up.left.and.arrow.down.right").padding(8)
+                                    .background(.black.opacity(0.6),in:Circle()).padding(9)
+                            }
+                        }
+                }.disabled(m.current == nil).help(tr("Full screen","На весь экран"))
+                if let song = m.current {
+                    HStack {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(song.title).font(.title3.bold()).lineLimit(1)
+                            Text(song.artist).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        heart(song)
+                    }
+                    Button { details = song } label:{ Label(song.quality,systemImage:"waveform").font(.caption) }.buttonStyle(Tile())
+                }
+                Divider()
+                Text(tr("Up next","Далее")).bold()
+            }
+            ScrollView {
+                LazyVStack(spacing:10) {
+                    ForEach(Array(m.queue.indices.dropFirst(fullQueue ? 0 : m.index + 1)),id:\.self) { i in
+                        row(m.queue[i]) { m.start(i) }
+                    }
+                }
+            }
+        }.padding(16).padding(.top,8).frame(width:285)
+    }
+    func expand() {
+        guard m.current != nil, let window = NSApp.keyWindow else { return }
+        focused = false
+        enteredFullScreen = !window.styleMask.contains(.fullScreen)
+        immersive = true
+        if enteredFullScreen { window.toggleFullScreen(nil) }
+    }
+    func collapse() {
+        immersive = false
+        if enteredFullScreen, let window = NSApp.keyWindow, window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+        }
+        enteredFullScreen = false
+    }
+    func presentation(_ song:Song) -> some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width * 0.6,geo.size.height * 0.53,690)
+            VStack(spacing:0) {
+                Spacer()
+                Cover(song:song).frame(width:side,height:side)
+                    .clipShape(RoundedRectangle(cornerRadius:22))
+                    .id(song.id).transition(.opacity).animation(.easeInOut(duration:0.28),value:song.id)
+                VStack(spacing:7) {
+                    Text(song.title).font(.system(size:32,weight:.semibold)).lineLimit(2).minimumScaleFactor(0.7)
+                    Text(song.artist).font(.title3).foregroundStyle(.secondary).lineLimit(1)
+                    Button { details = song } label:{
+                        Label(song.quality,systemImage:"waveform").font(.callout)
+                    }.buttonStyle(Tile()).padding(.top,5)
+                }.multilineTextAlignment(.center).frame(maxWidth:640).padding(.vertical,20)
+                transport
+                Spacer()
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                .background(.black)
+                .overlay(alignment:.topLeading) {
+                    Button(action:collapse) { Image(systemName:"arrow.down.right.and.arrow.up.left") }
+                        .buttonStyle(Tile()).keyboardShortcut(.cancelAction)
+                        .help(tr("Back to library","К библиотеке")).padding(36)
+                }
+                .overlay(alignment:.topTrailing) { heart(song).font(.title2).padding(40) }
+        }
+    }
+    var transport:some View {
+            VStack(spacing:6) {
+                HStack(spacing:24) {
+                    icon("shuffle"){ m.shuffle() }.opacity(m.shuffled ? 1:0.45)
+                    icon("backward.end.fill"){m.previous()}
+                    Button { m.toggle() } label: { Image(systemName:m.playing ? "pause.circle.fill":"play.circle.fill").font(.system(size:36)) }.keyboardShortcut(.space,modifiers:[])
+                    icon("forward.end.fill"){m.step(1)}
+                    icon("repeat"){m.looping.toggle()}.opacity(m.looping ? 1:0.45)
+                }.font(.title3)
+                SeekBar(audio:m.player).id(m.player.map { ObjectIdentifier($0) })
+            }.frame(minWidth:310,maxWidth:460)
+    }
+    var bar:some View {
+        HStack {
+            HStack {
+                Button(action:expand) { Cover(song:m.current).frame(width:62,height:62) }
+                    .disabled(m.current == nil).help(tr("Full screen","На весь экран"))
+                VStack(alignment:.leading,spacing:4) {
+                    Text(m.current?.title ?? "SONIQ").bold()
+                    Text(m.current?.artist ?? "").foregroundStyle(.secondary)
+                }.lineLimit(1)
+                Spacer()
+            }.frame(maxWidth:.infinity)
+            transport
+            HStack {
+                Spacer()
+                SoundControl(output:output)
+                Routes().frame(width:32,height:32)
+                    .background(Color(white:0.105),in:RoundedRectangle(cornerRadius:12))
+                    .padding(.leading,10).help(tr("Audio output","Аудиовыход"))
+            }.frame(maxWidth:.infinity)
+        }.padding(.horizontal,18).frame(height:98)
+    }
+    var body:some View {
+        VStack(spacing:0) {
+            if immersive, let song = m.current {
+                presentation(song)
+            } else {
+                HStack(spacing:0) {
+                    sidebar
+                    center
+                    if showInspector { Divider(); right.transition(.move(edge:.trailing)) }
+                }
+                Divider()
+                bar
+            }
+        }.foregroundStyle(.white).buttonStyle(.plain).tint(.white).background(Color(white:0.035)).ignoresSafeArea()
+        .onReceive(NotificationCenter.default.publisher(for:NSWindow.didExitFullScreenNotification)) { _ in
+            immersive = false
+            enteredFullScreen = false
+        }
+        .onChange(of:m.current?.id) { id in if id == nil && immersive { collapse() } }
+        .sheet(item:$details) { song in Details(song:song,output:output) }
+        .alert(tr("New playlist","Новый плейлист"),isPresented:$creating) {
+            TextField(tr("Name","Название"),text:$name)
+            Button(tr("Cancel","Отмена"),role:.cancel){pending = nil}
+            Button(tr("Create","Создать")){
+                m.data.lists[name] = pending.map{[$0]} ?? []
+                pending = nil
+                go(Place(tab:6,key:name))
+            }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || m.data.lists[name] != nil)
+        }
+        .alert("SONIQ",isPresented:Binding(get:{!m.error.isEmpty},set:{_ in m.error = ""})){ Button("OK"){m.error = ""} } message:{Text(m.error)}
+    }
+}
