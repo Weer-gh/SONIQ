@@ -24,10 +24,11 @@ for abi in arm64-v8a x86_64; do
   lib="$tmp/$abi/libsoniq_engine_android.so"
   [[ -s "$lib" ]] || { echo "No SONIQ native library for $abi" >&2; exit 3; }
   case "$abi" in arm64-v8a) triple=aarch64-linux-android ;; x86_64) triple=x86_64-linux-android ;; esac
-  # Only ship the NDK's C++ shared runtime when explicitly needed by a native dependency.
-  if "$readelf" -d "$lib" | grep -F 'Shared library: [libc++_shared.so]' >/dev/null; then
-    cp "$toolchain/sysroot/usr/lib/$triple/libc++_shared.so" "$tmp/$abi/"
-  fi
+  # Both the dependency edge and the exact per-ABI NDK runtime must ship.
+  "$readelf" -d "$lib" | grep -F 'Shared library: [libc++_shared.so]' >/dev/null || {
+    echo "Missing required C++ runtime DT_NEEDED for $abi" >&2; exit 3;
+  }
+  cp "$toolchain/sysroot/usr/lib/$triple/libc++_shared.so" "$tmp/$abi/"
   for dep in "$tmp/$abi"/*.so; do
     "$readelf" --program-headers --wide "$dep" | awk '
       $1=="LOAD" {present=1; if ($NF !~ /^0x[0-9a-fA-F]+$/ || length($NF)<6 || (length($NF)==6 && substr($NF,3,1) ~ /[0123]/)) bad=1}
