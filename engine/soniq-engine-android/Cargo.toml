@@ -19,6 +19,6 @@ resampler = { path = "../resampler" }
 libc = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
-oboe = "0.6.1"
+oboe = { version = "0.6.1", features = ["shared-stdcxx"] }
 jni = { version = "0.21", default-features = false }
 libusb1-sys = { version = "0.7", features = ["vendored"] }
