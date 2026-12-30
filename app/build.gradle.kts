@@ -20,6 +20,8 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".enginepreview"
+            // The experimental Rust engine is built for 64-bit Android.
+            ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
             resValue("string", "app_label", "SONIQ Preview")
         }
         release {
@@ -42,6 +44,12 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+}
+androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+    variant.outputs.forEach { output ->
+        output.versionCode.set(35)
+        output.versionName.set("1.16-alpha2")
     }
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
