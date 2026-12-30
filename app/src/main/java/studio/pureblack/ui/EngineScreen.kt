@@ -87,6 +87,10 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
                     Label(if (!NativeBindings.available) reason("EngineUnavailable") else
                         localized("USB Direct is experimental. If the DAC is unavailable, the native engine can use Oboe.",
                             "USB Direct экспериментален. Если ЦАП недоступен, нативный движок может перейти на Oboe."),lines = 5)
+                    NativeBindings.loadError?.let { error ->
+                        Label(localized("Engine load error (not a USB connection issue):",
+                            "Ошибка загрузки движка (не связана с подключением USB):") + " " + error, lines = 6)
+                    }
                     if (opts.mode in listOf(EngineMode.Auto,EngineMode.UsbDirect)) WideButton(localized("Connect USB DAC","Подключить USB-ЦАП"),
                         Icons.Rounded.Usb, click = m::requestEngineUsb)
                 }
