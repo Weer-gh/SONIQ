@@ -69,16 +69,33 @@ jobs:
           set -euo pipefail
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           image="system-images;android-35;google_apis;x86_64"
-          "$sdk/sdkmanager" "emulator" "$image"
+          "$sdk/sdkmanager" "platform-tools" "emulator" "$image"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          test -x "$adb_bin"
+          "$adb_bin" start-server
           echo no | "$sdk/avdmanager" create avd --name soniq_ci -k "$image" --force
           sudo chmod a+rw /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -avd soniq_ci -port 5554 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emu=$!
-          trap 'kill "$emu" 2>/dev/null || true' EXIT
+          cleanup_emulator() {
+            status=$?
+            if [[ "$status" -ne 0 ]]; then
+              "$adb_bin" devices -l || true
+              tail -100 "$RUNNER_TEMP/emulator.log" || true
+            fi
+            kill "$emu" 2>/dev/null || true
+            exit "$status"
+          }
+          trap cleanup_emulator EXIT
           export ANDROID_SERIAL=emulator-5554
-          timeout 360 adb wait-for-device
-          until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; do sleep 2; done
-          adb shell input keyevent 82
+          deadline=$((SECONDS+420))
+          until [[ "$(timeout 5 "$adb_bin" -s "$ANDROID_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; do
+            kill -0 "$emu" 2>/dev/null || { echo "Android emulator exited during boot"; exit 1; }
+            (( SECONDS < deadline )) || { echo "Android emulator did not boot within 7 minutes"; exit 1; }
+            sleep 2
+          done
+          "$adb_bin" -s "$ANDROID_SERIAL" shell input keyevent 82
           ./gradlew --no-daemon :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=studio.pureblack.EngineBridgeTest
       - name: Bundle matching source including vendored native dependencies
         run: bash engine/bundle-source.sh
