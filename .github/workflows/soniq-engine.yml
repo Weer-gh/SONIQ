@@ -1,0 +1,71 @@
+name: SONIQ Android engine
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'engine/**'
+      - 'app/**'
+      - 'gradle/**'
+      - '*.gradle.kts'
+      - '.github/workflows/soniq-engine.yml'
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install build tools
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install --locked cargo-ndk --version 4.1.2
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Test Rust workspace
+        working-directory: engine
+        run: cargo test --workspace --locked
+      - name: Exercise C ABI with a plain C consumer
+        working-directory: engine
+        run: |
+          cargo build --package soniq-engine-android --locked
+          cc -Werror -Iinclude tests/c_abi.c -Ltarget/debug -lsoniq_engine_android -o "$RUNNER_TEMP/c_abi"
+          LD_LIBRARY_PATH="$PWD/target/debug" "$RUNNER_TEMP/c_abi"
+      - name: Build ARM64 and x86_64 libraries
+        run: bash engine/build-android.sh
+      - name: Run Android JVM tests and package debug APK
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Confirm both native libraries are packaged
+        shell: bash
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -p "$apk" "lib/$abi/libsoniq_engine_android.so" > "$RUNNER_TEMP/engine-$abi.so"
+            test -s "$RUNNER_TEMP/engine-$abi.so"
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+          unzip -p "$apk" assets/soniq-engine-licenses/libusb-COPYING.txt | grep 'GNU LESSER GENERAL PUBLIC LICENSE' >/dev/null
+          unzip -p "$apk" assets/soniq-engine-licenses/toolchain/RUST-VERSION.txt
+      - name: Bundle matching source including vendored native dependencies
+        run: bash engine/bundle-source.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soniq-engine-debug
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            build/soniq-corresponding-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7

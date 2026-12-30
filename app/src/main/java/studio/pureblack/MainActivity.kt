@@ -57,7 +57,7 @@ class MainActivity : ComponentActivity() {
                         request.launch(audioPermission)
                     }
                 }, if (pickerAvailable) ({
-                    try { open.launch(arrayOf("audio/*", "application/octet-stream", "application/flac")) }
+                    try { open.launch(arrayOf("audio/*", "application/octet-stream", "application/flac", "application/ogg", "application/x-wavpack")) }
                     catch (_: android.content.ActivityNotFoundException) { model.notice.value = localized("System file picker unavailable", "Системный проводник недоступен") }
                 }) else null) }
             }
@@ -128,7 +128,8 @@ class MainActivity : ComponentActivity() {
                         composable("mix/{id}") { entry ->
                             Playlist(m, entry.arguments?.getString("id").orEmpty(), byUri, stars, { nav.popBackStack() }, actions)
                         }
-                        composable("settings") { SettingsScreen(m, access, grant, open) }
+                        composable("settings") { SettingsScreen(m, access, grant, open) { nav.navigate("engine") } }
+                        composable("engine") { EngineScreen(m) { nav.popBackStack() } }
                     }
                 }
                 SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))

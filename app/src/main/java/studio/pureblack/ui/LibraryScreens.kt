@@ -162,7 +162,7 @@ private data class LibraryMatches(
                     Spacer(Modifier.height(8.dp))
                     Text(if (!access && open == null) localized("Allow audio access to see albums on this device.", "Разрешите доступ к аудио, чтобы увидеть альбомы на устройстве.")
                         else if (!access) localized("Allow audio access or open a file using the system file picker.", "Разрешите доступ к аудио или откройте аудиофайл через системный проводник.")
-                        else localized("Add FLAC or MP3 files to the Music folder and refresh your library.", "Добавьте FLAC или MP3 в папку Music и обновите библиотеку."), color = Soft, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        else localized("Add audio files to the Music folder, then refresh your library.", "Добавьте аудиофайлы в папку Music и обновите библиотеку."), color = Soft, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                     Spacer(Modifier.height(18.dp))
                     if (!access) WideButton(localized("Allow access", "Разрешить доступ"), Icons.Rounded.LibraryMusic, click = grant)
                     if (open != null) TextButton(onClick = open) { Text(localized("Open audio", "Открыть аудио")) }

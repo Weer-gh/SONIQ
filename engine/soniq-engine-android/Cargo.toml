@@ -1,0 +1,24 @@
+[package]
+name = "soniq-engine-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "soniq_engine_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+engine-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+decoder = { path = "../decoder" }
+ring-buffer = { path = "../ring-buffer" }
+dsp = { path = "../dsp" }
+resampler = { path = "../resampler" }
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+oboe = "0.6.1"
+jni = { version = "0.21", default-features = false }
+libusb1-sys = { version = "0.7", features = ["vendored"] }

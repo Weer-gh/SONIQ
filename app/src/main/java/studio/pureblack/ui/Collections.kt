@@ -176,7 +176,7 @@ private fun favoriteTracks(tracks: Collection<Track>, stars: Set<String>) =
         }
     }
 }
-@Composable fun SettingsScreen(m: StudioModel, access: Boolean, grant: () -> Unit, open: (() -> Unit)?) {
+@Composable fun SettingsScreen(m: StudioModel, access: Boolean, grant: () -> Unit, open: (() -> Unit)?, openEngine: () -> Unit = {}) {
     val output by m.studio.output.collectAsStateWithLifecycle()
     val scan by m.studio.library.state.collectAsStateWithLifecycle()
     LaunchedEffect(scan.message) { scan.message?.let { m.notice.value = it } }
@@ -197,8 +197,15 @@ private fun favoriteTracks(tracks: Collection<Track>, stars: Set<String>) =
                 }
                 Label(if (scan.skipped > 0) localized("Skipped files: ${scan.skipped}", "Пропущено файлов: ${scan.skipped}") else "\u00a0")
                 HorizontalDivider(color = Line)
-                Text(localized("Audio output", "Аудиовывод"))
-                Label(localized("Automatic · ${displayLabel(output.route)}", "Автоматически · ${displayLabel(output.route)}"), lines = 2)
+                Surface(onClick = openEngine, modifier = Modifier.fillMaxWidth(), shape = Shape, color = Panel) {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(localized("Audio output", "Аудиовывод"), color = Paper)
+                            Label(displayLabel(output.route), lines = 2)
+                        }
+                        Icon(Icons.Rounded.Tune, localized("Audio engine", "Аудиодвижок"), tint = Soft)
+                    }
+                }
             }
             Column(Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {

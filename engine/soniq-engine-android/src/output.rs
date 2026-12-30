@@ -1,0 +1,249 @@
+use crate::{
+    err,
+    render::{Clock, Render},
+    ErrCode, E,
+};
+use engine_api::{ActiveSink, OutputFormat, OutputMode, SampleFormat, SourceFormat};
+use ring_buffer::{pcm_ring, Producer};
+use std::os::fd::OwnedFd;
+use std::sync::{atomic::Ordering, Arc};
+pub(crate) struct UsbAttachment {
+    pub fd: OwnedFd,
+    pub id: i32,
+}
+pub(crate) struct Route {
+    pub clock: Arc<Clock>,
+    pub writer: Producer,
+    pub format: OutputFormat,
+    pub kind: ActiveSink,
+    pub rates: Vec<u32>,
+    pub warning: Option<String>,
+    sink: Sink,
+}
+enum Sink {
+    #[cfg(target_os = "android")]
+    Oboe(crate::oboe_output::OboeOut),
+    #[cfg(target_os = "android")]
+    Usb(crate::usb::UsbStream),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<()>),
+    #[allow(dead_code)]
+    None,
+}
+fn wire(rate: u32, ch: u16) -> Result<(Arc<Clock>, Producer, Render), E> {
+    if !(8000..=768000).contains(&rate) || !(1..=16).contains(&ch) {
+        return Err(err(
+            ErrCode::UnsupportedFormat,
+            "Unsupported channel count or sampling frequency",
+        ));
+    }
+    let (writer, reader) = pcm_ring(rate as usize * 2 * ch as usize)
+        .map_err(|e| err(ErrCode::Internal, format!("Ring: {e:?}")))?;
+    let clock = Arc::new(Clock::default());
+    clock.rate.store(rate, Ordering::Release);
+    let render = Render::new(reader, clock.clone(), ch as usize);
+    Ok((clock, writer, render))
+}
+#[cfg(target_os = "android")]
+fn usb_failure(stage: &str, e: crate::usb::UsbError) -> E {
+    use crate::usb::UsbError::*;
+    let code = match &e {
+        Permission => ErrCode::UsbPermissionMissing,
+        Disconnected => ErrCode::DeviceDisconnected,
+        Unsupported | NoRate | MalformedDescriptor => ErrCode::UsbDescriptorUnsupported,
+        _ => ErrCode::SinkUnavailable,
+    };
+    err(code, format!("USB {stage}: {e}"))
+}
+impl Route {
+    pub fn open(
+        src: &SourceFormat,
+        mode: OutputMode,
+        usb: Option<&UsbAttachment>,
+    ) -> Result<Self, E> {
+        if mode == OutputMode::LegacyMedia3 {
+            return Err(err(
+                ErrCode::InvalidState,
+                "Legacy playback is owned by Media3",
+            ));
+        }
+        #[cfg(target_os = "android")]
+        {
+            use std::os::fd::AsFd;
+            let mut warning = None;
+            if matches!(mode, OutputMode::UsbDirect | OutputMode::Auto) {
+                if let Some(usb) = usb {
+                    let result = (|| -> Result<Self, E> {
+                        let device = crate::usb::UsbDevice::open(usb.fd.as_fd())
+                            .map_err(|e| usb_failure("open", e))?;
+                        let fmt = device
+                            .negotiate(src.sample_rate, src.channels, src.bit_depth.unwrap_or(16))
+                            .map_err(|e| usb_failure("negotiate", e))?;
+                        let (clock, writer, mut render) = wire(fmt.rate, src.channels)?;
+                        let stream = device
+                            .start(
+                                src.sample_rate,
+                                src.channels,
+                                src.bit_depth.unwrap_or(16),
+                                Box::new(move |out| render.fill(out)),
+                            )
+                            .map_err(|e| usb_failure("start", e))?;
+                        if stream.rate() != fmt.rate || stream.bits() != fmt.bits {
+                            return Err(err(
+                                ErrCode::SinkUnavailable,
+                                "USB actual format differs from negotiation",
+                            ));
+                        }
+                        let format = match (fmt.bits, fmt.slot_bytes) {
+                            (16, 2) => SampleFormat::I16,
+                            (24, 3) => SampleFormat::I24Packed,
+                            (32, 4) | (24, 4) => SampleFormat::I32,
+                            _ => {
+                                return Err(err(
+                                    ErrCode::UnsupportedFormat,
+                                    "Noncanonical USB PCM format",
+                                ))
+                            }
+                        };
+                        Ok(Self {
+                            clock,
+                            writer,
+                            format: OutputFormat {
+                                sample_rate: fmt.rate,
+                                channels: src.channels,
+                                sample_format: format,
+                            },
+                            rates: stream.rates().to_vec(),
+                            kind: ActiveSink::UsbUac,
+                            warning: None,
+                            sink: Sink::Usb(stream),
+                        })
+                    })();
+                    match result {
+                        Ok(route) => return Ok(route),
+                        Err(e) if mode == OutputMode::UsbDirect => return Err(e),
+                        Err(e) => warning = Some(e.to_string()),
+                    }
+                } else if mode == OutputMode::UsbDirect {
+                    return Err(err(ErrCode::UsbPermissionMissing, "No permitted USB DAC"));
+                }
+            }
+            let mut last = None;
+            for api in [oboe::AudioApi::AAudio, oboe::AudioApi::OpenSLES] {
+                let (clock, writer, render) = wire(src.sample_rate.max(48000), src.channels)?;
+                match crate::oboe_output::OboeOut::open(render, src.channels as usize, api) {
+                    Ok(o) => {
+                        return Ok(Self {
+                            clock,
+                            writer,
+                            format: OutputFormat {
+                                sample_rate: o.rate,
+                                channels: src.channels,
+                                sample_format: SampleFormat::F32,
+                            },
+                            kind: o.kind,
+                            rates: vec![],
+                            warning,
+                            sink: Sink::Oboe(o),
+                        })
+                    }
+                    Err(e) => last = Some(e),
+                }
+            }
+            Err(last.unwrap_or_else(|| {
+                err(ErrCode::SinkUnavailable, "Oboe could not open this device")
+            }))
+        }
+        #[cfg(all(not(target_os = "android"), test))]
+        {
+            let _ = usb;
+            if mode == OutputMode::UsbDirect {
+                return Err(err(ErrCode::UsbPermissionMissing, "No USB in host tests"));
+            }
+            let (clock, writer, mut render) = wire(src.sample_rate, src.channels)?;
+            let n = (src.sample_rate / 100) as usize * src.channels as usize;
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let mut buf = vec![0.; n];
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => render.fill(&mut buf),
+                        _ => break,
+                    }
+                }
+            });
+            Ok(Self {
+                clock,
+                writer,
+                format: OutputFormat {
+                    sample_rate: src.sample_rate,
+                    channels: src.channels,
+                    sample_format: SampleFormat::F32,
+                },
+                kind: ActiveSink::OboeAAudio,
+                rates: vec![],
+                warning: None,
+                sink: Sink::Test(tx),
+            })
+        }
+        #[cfg(all(not(target_os = "android"), not(test)))]
+        {
+            let _ = (src, mode, usb);
+            Err(err(
+                ErrCode::SinkUnavailable,
+                "Native output is available only on Android",
+            ))
+        }
+    }
+    pub fn faulted(&self) -> bool {
+        self.clock.disconnected.load(Ordering::Acquire)
+            || match &self.sink {
+                #[cfg(target_os = "android")]
+                Sink::Usb(u) => u.faulted(),
+                _ => false,
+            }
+    }
+    pub fn xruns(&self) -> u64 {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Oboe(o) => o.xruns(),
+            _ => 0,
+        }
+    }
+    pub fn hardware_volume(&mut self, v: f32) -> Result<f32, E> {
+        match &mut self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u
+                .set_volume_linear(v)
+                .map_err(|e| err(ErrCode::SinkUnavailable, format!("USB volume: {e:?}"))),
+            _ => {
+                let _ = v;
+                Err(err(
+                    ErrCode::SinkUnavailable,
+                    "Hardware volume not available on output",
+                ))
+            }
+        }
+    }
+    pub fn volume_db(&self) -> Option<f32> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.volume_db(),
+            _ => None,
+        }
+    }
+    pub fn fade_down(&self) {
+        let s = &self.clock;
+        let active = s.wanted.swap(false, Ordering::AcqRel);
+        if !active {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(45);
+        while !s.quiet.load(Ordering::Acquire)
+            && std::time::Instant::now() < until
+            && !self.faulted()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}

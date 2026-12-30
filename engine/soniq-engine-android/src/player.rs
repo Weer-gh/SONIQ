@@ -1,0 +1,882 @@
+//! Single ownership: one producer thread decodes, resamples, stages commands, and
+//! opens/closes devices. The device callback exclusively consumes the PCM ring.
+use crate::{
+    err,
+    output::{Route, UsbAttachment},
+    ErrCode, E,
+};
+use decoder::TrackDecoder;
+use dsp::Processor;
+use engine_api::*;
+use resampler::{Quality, Resampler};
+use serde::Serialize;
+use std::{
+    fs::File,
+    os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
+    sync::{
+        atomic::Ordering,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(crate) enum Source {
+    Path(PathBuf),
+    File(Arc<File>, u64, Option<u64>),
+}
+impl Source {
+    fn open(&self) -> Result<TrackDecoder, E> {
+        match self {
+            Self::Path(path) => TrackDecoder::open_path(path),
+            Self::File(file, offset, len) => {
+                TrackDecoder::open_fd_range(file.as_fd(), *offset, *len, None)
+            }
+        }
+    }
+}
+pub(crate) enum Action {
+    Load(Source, u64, bool),
+    Queue(Source),
+    ClearNext,
+    Control(EngineCommand),
+    Quality(Quality),
+    Attach(OwnedFd, i32),
+    Detach(i32, SyncSender<()>),
+    Shutdown,
+}
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct View {
+    #[serde(flatten)]
+    pub snapshot: EngineSnapshot,
+    pub load_sequence: u64,
+    pub track_sequence: u64,
+    pub ended: bool,
+    pub warning: Option<String>,
+}
+struct Track {
+    source: Source,
+    fmt: SourceFormat,
+    precision: Precision,
+    duration: u64,
+    tags: ReplayGainTags,
+    dec: TrackDecoder,
+}
+#[derive(Clone)]
+struct Visible {
+    source: Source,
+    fmt: SourceFormat,
+    precision: Precision,
+    duration: u64,
+}
+impl Track {
+    fn new(source: Source, start: u64) -> Result<Self, E> {
+        let mut dec = source.open()?;
+        if start > 0 {
+            dec.seek_ms(start)?;
+        }
+        let info = dec.info();
+        let fmt = info.source_format();
+        Ok(Self {
+            source,
+            fmt,
+            duration: info.duration_ms.unwrap_or(0),
+            precision: info.precision,
+            tags: info.replay_gain,
+            dec,
+        })
+    }
+    fn visible(&self) -> Visible {
+        Visible {
+            source: self.source.clone(),
+            fmt: self.fmt.clone(),
+            duration: self.duration,
+            precision: self.precision,
+        }
+    }
+}
+struct Pipeline {
+    visible: Visible,
+    track: Track,
+    dsp: Processor,
+    resampler: Resampler,
+    route: Route,
+    scratch: Vec<f32>,
+    pending: Vec<f32>,
+    at: usize,
+    produced: u64,
+    before: u64,
+    offset: u64,
+    epoch: u64,
+    refilling: bool,
+    eof: bool,
+    boundary: Option<(u64, Visible)>,
+    clips: u64,
+    staged_clips: u64,
+    base_xruns: u64,
+    base_short: u64,
+    started: bool,
+    applied_volume: f32,
+}
+// Keep this guard on the worker, never the sink callback. With rate conversion
+// disabled it is a complete no-op, preserving even the exact f32 bit patterns.
+// The limiter's -0.1 dBFS ceiling applies to regenerated PCM as well as input.
+fn post_src_guard(samples: &mut [f32], active: bool, limiter: bool) -> u64 {
+    if !active {
+        return 0;
+    }
+    const CEILING: f32 = 0.9885531;
+    let mut count = 0u64;
+    for x in samples {
+        if limiter && x.abs() > CEILING {
+            *x = x.clamp(-CEILING, CEILING);
+            count += 1;
+        } else if x.abs() >= 1.0 {
+            count += 1;
+        }
+    }
+    count
+}
+#[cfg(test)]
+mod src_guard_tests {
+    use super::*;
+    #[test]
+    fn strict_bypass_is_bit_exact_even_above_ceiling() {
+        let mut a = [1.05, -1.05, -0.0, 0.5];
+        let before = a.map(f32::to_bits);
+        assert_eq!(post_src_guard(&mut a, false, true), 0);
+        assert_eq!(a.map(f32::to_bits), before);
+    }
+    #[test]
+    fn regenerated_headroom_is_counted_with_and_without_limiter() {
+        let mut a = [1.01, -1.05, 1., 0.999, -0.75];
+        assert_eq!(post_src_guard(&mut a, true, false), 3);
+        assert_eq!(a, [1.01, -1.05, 1., 0.999, -0.75]);
+        assert_eq!(post_src_guard(&mut a, true, true), 4);
+        assert_eq!(a, [0.9885531, -0.9885531, 0.9885531, 0.9885531, -0.75]);
+    }
+}
+impl Pipeline {
+    fn new(
+        track: Track,
+        offset: u64,
+        mode: OutputMode,
+        usb: Option<&UsbAttachment>,
+        cfg: &DspConfig,
+        quality: Quality,
+        vol: VolumeMode,
+        gain: f32,
+    ) -> Result<Self, E> {
+        let mut route = Route::open(&track.fmt, mode, usb)?;
+        let mut dsp = Processor::new(
+            track.fmt.sample_rate,
+            track.fmt.channels as usize,
+            cfg,
+            track.tags,
+        )?;
+        let applied_volume = apply_volume(&mut dsp, &mut route, vol, gain)?;
+        // A newly opened stream starts at the selected gain (including true mute).
+        // The output's attack envelope owns startup, not a simultaneous ramp from unity.
+        dsp.reset();
+        let resampler = Resampler::new(
+            track.fmt.sample_rate,
+            route.format.sample_rate,
+            track.fmt.channels as usize,
+            quality,
+        )?;
+        Ok(Self {
+            visible: track.visible(),
+            track,
+            dsp,
+            resampler,
+            route,
+            scratch: Vec::new(),
+            pending: Vec::new(),
+            at: 0,
+            produced: 0,
+            before: 0,
+            offset,
+            epoch: 0,
+            refilling: true,
+            eof: false,
+            boundary: None,
+            clips: 0,
+            staged_clips: 0,
+            base_xruns: 0,
+            base_short: 0,
+            started: false,
+            applied_volume,
+        })
+    }
+    fn written(&self) -> u64 {
+        self.route.clock.rendered.load(Ordering::Acquire)
+    }
+    fn position(&self) -> u64 {
+        let ms = self.offset.saturating_add(
+            self.written().saturating_sub(self.before) * 1000
+                / u64::from(self.route.format.sample_rate.max(1)),
+        );
+        if self.visible.duration > 0 {
+            ms.min(self.visible.duration)
+        } else {
+            ms
+        }
+    }
+    fn transition(&mut self, sequence: &mut u64) {
+        if self
+            .boundary
+            .as_ref()
+            .is_some_and(|(at, _)| self.written() >= *at)
+        {
+            if let Some((at, next)) = self.boundary.take() {
+                self.visible = next;
+                self.before = at;
+                self.offset = 0;
+                *sequence = sequence.saturating_add(1);
+                self.base_short = self.route.clock.shortages.load(Ordering::Relaxed);
+                self.base_xruns = self.route.xruns();
+                self.clips = std::mem::take(&mut self.staged_clips);
+            }
+        }
+    }
+    fn pump(
+        &mut self,
+        next: &mut Option<Track>,
+        cfg: &DspConfig,
+        quality: Quality,
+    ) -> Result<bool, E> {
+        // Decode in bursts. A large ring tolerates scheduling stalls without spinning
+        // the worker for every frame; commands are still handled immediately.
+        if self.route.writer.free_samples() == 0 {
+            self.refilling = false;
+        }
+        if !self.refilling
+            && !self
+                .route
+                .writer
+                .needs_refill(self.route.writer.capacity() * 3 / 4)
+        {
+            return Ok(false);
+        }
+        self.refilling = true;
+        if self.at < self.pending.len() {
+            let n = self.route.writer.write(&self.pending[self.at..]);
+            self.at += n;
+            self.produced += (n / self.route.format.channels as usize) as u64;
+            return Ok(n != 0);
+        }
+        // Decode at most one packet per pump so incoming controls are always serviced.
+        self.pending.clear();
+        self.at = 0;
+        let matched = self.boundary.is_none()
+            && next.as_ref().is_some_and(|n| {
+                n.fmt.sample_rate == self.track.fmt.sample_rate
+                    && n.fmt.channels == self.track.fmt.channels
+                    && n.fmt.bit_depth == self.track.fmt.bit_depth
+            });
+        if self.eof {
+            // A late queue request arrived after the previous resampler had been drained.
+            if let Some(n) = next.take_if(|_| matched) {
+                self.boundary = Some((self.produced, n.visible()));
+                if cfg.replay_gain != ReplayGainMode::Off && self.track.tags != n.tags {
+                    self.dsp.set_config(cfg, n.tags)?;
+                }
+                self.resampler = Resampler::new(
+                    n.fmt.sample_rate,
+                    self.route.format.sample_rate,
+                    n.fmt.channels as usize,
+                    quality,
+                )?;
+                self.epoch = self.produced;
+                self.track = n;
+                self.eof = false;
+                self.route.clock.eof.store(false, Ordering::Release);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        match self.track.dec.next_block()? {
+            Some(block) => {
+                // Decode data is owned by Symphonia and valid only until next call.
+                self.scratch.clear();
+                self.scratch.extend_from_slice(block);
+                let stats = self.dsp.process(&mut self.scratch);
+                let count = if self.boundary.is_some() {
+                    &mut self.staged_clips
+                } else {
+                    &mut self.clips
+                };
+                *count = count.saturating_add(stats.clipped_samples);
+                self.resampler
+                    .push_interleaved(&self.scratch, &mut self.pending)?;
+            }
+            None if matched => {
+                if let Some(n) = next.take() {
+                    // A queued, compatible track is a continuation of one PCM
+                    // timeline: never pad the filter, reset EQ tails or reopen output.
+                    let at = self.epoch + self.resampler.expected_output_frames();
+                    self.boundary = Some((at, n.visible()));
+                    if cfg.replay_gain != ReplayGainMode::Off && self.track.tags != n.tags {
+                        self.dsp.set_config(cfg, n.tags)?;
+                    }
+                    self.track = n;
+                }
+            }
+            None => {
+                self.resampler.finish(&mut self.pending)?;
+                self.eof = true;
+                self.route.clock.eof.store(true, Ordering::Release);
+            }
+        }
+        if self.resampler.active() {
+            // Rubato lookahead can emit the end of one track and the beginning
+            // of another in a single packet. Attribute post-SRC peaks to the
+            // corresponding media frame timeline.
+            let split = self
+                .boundary
+                .as_ref()
+                .map(|(at, _)| {
+                    at.saturating_sub(self.produced)
+                        .saturating_mul(u64::from(self.route.format.channels))
+                        .min(self.pending.len() as u64) as usize
+                })
+                .unwrap_or(self.pending.len());
+            let (current, staged) = self.pending.split_at_mut(split);
+            self.clips =
+                self.clips
+                    .saturating_add(post_src_guard(current, true, cfg.limiter_enabled));
+            self.staged_clips =
+                self.staged_clips
+                    .saturating_add(post_src_guard(staged, true, cfg.limiter_enabled));
+        }
+        Ok(true)
+    }
+}
+fn apply_volume(
+    dsp: &mut Processor,
+    route: &mut Route,
+    mode: VolumeMode,
+    gain: f32,
+) -> Result<f32, E> {
+    let applied = match mode {
+        VolumeMode::SystemPassthrough => 1.,
+        VolumeMode::Software => gain,
+        VolumeMode::UsbHardware => {
+            if let Err(e) = route.hardware_volume(gain) {
+                route.warning = Some(format!("{e}; using software gain"));
+                gain
+            } else {
+                1.
+            }
+        }
+    };
+    dsp.set_volume(applied)?;
+    Ok(applied)
+}
+
+struct Player {
+    view: View,
+    mode: OutputMode,
+    cfg: DspConfig,
+    quality: Quality,
+    volume_mode: VolumeMode,
+    gain: f32,
+    usb: Option<UsbAttachment>,
+    pipe: Option<Pipeline>,
+    next: Option<Track>,
+    wanted: bool,
+    direct_unplugged: bool,
+    loads: u64,
+    parked: Option<(Visible, u64)>,
+    last_reopen: Option<Instant>,
+}
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            view: View::default(),
+            mode: OutputMode::LegacyMedia3,
+            cfg: DspConfig::default(),
+            quality: Quality::Balanced,
+            volume_mode: VolumeMode::SystemPassthrough,
+            gain: 1.,
+            usb: None,
+            pipe: None,
+            next: None,
+            wanted: false,
+            direct_unplugged: false,
+            loads: 0,
+            parked: None,
+            last_reopen: None,
+        }
+    }
+}
+impl Player {
+    fn rebuild(&mut self, track: Track, pos: u64, autoplay: bool) -> Result<(), E> {
+        if let Some(p) = self.pipe.take() {
+            p.route.fade_down();
+            drop(p);
+        }
+        self.parked = None;
+        self.wanted = autoplay;
+        self.view.ended = false;
+        self.view.snapshot.last_error = None;
+        self.view.snapshot.state = EngineState::Loading;
+        if !autoplay {
+            self.parked = Some((track.visible(), pos));
+            return Ok(());
+        }
+        let p = Pipeline::new(
+            track,
+            pos,
+            if self.mode == OutputMode::UsbDirect && self.direct_unplugged {
+                OutputMode::Oboe
+            } else {
+                self.mode
+            },
+            self.usb.as_ref(),
+            &self.cfg,
+            self.quality,
+            self.volume_mode,
+            self.gain,
+        )?;
+        self.pipe = Some(p);
+        Ok(())
+    }
+    fn reopen(&mut self, pos: Option<u64>) -> Result<(), E> {
+        if let Some((v, old_pos)) = &self.parked {
+            let at = pos.unwrap_or(*old_pos);
+            let at = if v.duration > 0 {
+                at.min(v.duration)
+            } else {
+                at
+            };
+            if self.wanted {
+                let t = Track::new(v.source.clone(), at)?;
+                return self.rebuild(t, at, true);
+            }
+            self.parked = Some((v.clone(), at));
+            self.view.ended = false;
+            return Ok(());
+        }
+        let Some(p) = self.pipe.as_mut() else {
+            return Ok(());
+        };
+        p.transition(&mut self.view.track_sequence);
+        p.route.fade_down();
+        let pos = pos.unwrap_or_else(|| p.position());
+        if self.next.is_none() && p.boundary.is_some() {
+            self.next = Some(Track::new(p.track.source.clone(), 0)?);
+        }
+        let t = Track::new(p.visible.source.clone(), pos)?;
+        self.rebuild(t, pos, self.wanted)
+    }
+    // A timeline change does not require reclaiming the DAC or reopening Oboe.
+    // Fade down, keep the same hardware stream alive, discard queued PCM by
+    // generation and restart the clock relative to the already rendered frames.
+    fn reposition(&mut self, pos: Option<u64>) -> Result<(), E> {
+        let Some(p) = self.pipe.as_mut() else {
+            return self.reopen(pos);
+        };
+        p.route.fade_down();
+        p.transition(&mut self.view.track_sequence);
+        let mut at = pos.unwrap_or_else(|| p.position());
+        if p.visible.duration > 0 {
+            at = at.min(p.visible.duration);
+        }
+        if p.boundary.is_some() {
+            if self.next.is_none() {
+                self.next = Some(Track::new(p.track.source.clone(), 0)?);
+            }
+            p.track = Track::new(p.visible.source.clone(), at)?;
+            p.dsp.set_config(&self.cfg, p.track.tags)?;
+        } else {
+            p.track.dec.seek_ms(at)?;
+        }
+        let played = p.written();
+        p.route.writer.clear();
+        p.route.clock.eof.store(false, Ordering::Release);
+        p.scratch.clear();
+        p.pending.clear();
+        p.at = 0;
+        p.produced = played;
+        p.before = played;
+        p.offset = at;
+        p.epoch = played;
+        p.eof = false;
+        p.started = false;
+        p.refilling = true;
+        p.boundary = None;
+        p.staged_clips = 0;
+        p.dsp.reset();
+        p.resampler.reset();
+        self.view.ended = false;
+        Ok(())
+    }
+    fn park(&mut self, ended: bool) -> Result<(), E> {
+        if let Some(mut p) = self.pipe.take() {
+            p.route.fade_down();
+            p.transition(&mut self.view.track_sequence);
+            if self.next.is_none() && p.boundary.is_some() {
+                self.next = Some(Track::new(p.track.source.clone(), 0)?);
+            }
+            self.parked = Some((p.visible.clone(), p.position()));
+            p.route.writer.clear();
+        }
+        self.wanted = false;
+        self.view.ended = ended;
+        Ok(())
+    }
+    fn queue(&mut self, source: Option<Source>) -> Result<(), E> {
+        if self.pipe.is_none() && self.parked.is_none() {
+            return Err(err(ErrCode::InvalidState, "No active track"));
+        }
+        if let Some(p) = &mut self.pipe {
+            p.transition(&mut self.view.track_sequence);
+        }
+        // If next PCM is already staged but not heard, discard it before accepting
+        // a replacement. No ghost transition after removing a queued item.
+        if self.pipe.as_ref().is_some_and(|p| p.boundary.is_some()) {
+            self.reposition(None)?;
+        }
+        self.next = match source.map(|s| Track::new(s, 0)).transpose() {
+            Ok(track) => track,
+            Err(e) => {
+                let warning = Some(format!("Next track could not be opened: {e}"));
+                if let Some(p) = &mut self.pipe {
+                    p.route.warning = warning
+                } else {
+                    self.view.warning = warning
+                }
+                None
+            }
+        };
+        Ok(())
+    }
+    fn action(&mut self, cmd: Action) -> Result<(), E> {
+        match cmd {
+            Action::Load(src, ms, go) => {
+                self.loads = self.loads.saturating_add(1);
+                self.next = None;
+                self.view.track_sequence = 0;
+                self.last_reopen = None;
+                let t = Track::new(src, ms)?;
+                self.view = View::default();
+                self.rebuild(t, ms, go)
+            }
+            Action::Queue(src) => self.queue(Some(src)),
+            Action::ClearNext => {
+                if self.pipe.is_some() || self.parked.is_some() {
+                    self.queue(None)?
+                }
+                Ok(())
+            }
+            Action::Attach(fd, id) => {
+                self.direct_unplugged = false;
+                self.usb = Some(UsbAttachment { fd, id });
+                if matches!(self.mode, OutputMode::UsbDirect | OutputMode::Auto) {
+                    self.reopen(None)?
+                }
+                Ok(())
+            }
+            Action::Detach(id, ack) => {
+                let mut r = Ok(());
+                if self.usb.as_ref().is_some_and(|u| u.id == id) {
+                    self.usb = None;
+                    if self
+                        .pipe
+                        .as_ref()
+                        .is_some_and(|p| p.route.kind == ActiveSink::UsbUac)
+                    {
+                        if self.mode == OutputMode::UsbDirect {
+                            self.direct_unplugged = true;
+                        }
+                        r = self.reopen(None);
+                        if let Some(p) = &mut self.pipe {
+                            p.route.warning = Some("USB disconnected".into());
+                        }
+                        if r.is_err() {
+                            self.pipe = None;
+                        }
+                    }
+                }
+                let _ = ack.send(());
+                r
+            }
+            Action::Quality(q) => {
+                if self.quality != q {
+                    self.quality = q;
+                    self.reopen(None)?
+                }
+                Ok(())
+            }
+            Action::Control(c) => match c {
+                EngineCommand::Play => {
+                    self.wanted = true;
+                    if self.parked.is_some() {
+                        self.reopen(self.view.ended.then_some(0))?;
+                    }
+                    Ok(())
+                }
+                EngineCommand::Pause => self.park(self.view.ended),
+                EngineCommand::Stop => {
+                    if let Some(p) = self.pipe.take() {
+                        p.route.fade_down();
+                    }
+                    self.next = None;
+                    self.parked = None;
+                    self.wanted = false;
+                    self.view = View::default();
+                    Ok(())
+                }
+                EngineCommand::Seek { position_ms } => self.reposition(Some(position_ms)),
+                EngineCommand::SetOutputMode { mode } => {
+                    if mode != self.mode {
+                        self.direct_unplugged = false;
+                        self.mode = mode;
+                        if mode == OutputMode::LegacyMedia3 {
+                            return self.action(Action::Control(EngineCommand::Stop));
+                        }
+                        self.reopen(None)?;
+                    }
+                    Ok(())
+                }
+                EngineCommand::SetDspConfig { config } => {
+                    config.validate()?;
+                    if self.cfg == config {
+                        return Ok(());
+                    }
+                    if self.pipe.is_some() {
+                        self.reposition(None)?;
+                    }
+                    if let Some(p) = &mut self.pipe {
+                        p.dsp.set_config(&config, p.track.tags)?;
+                    }
+                    self.cfg = config;
+                    Ok(())
+                }
+                EngineCommand::SetVolume { mode, value_linear } => {
+                    if !(0.0..=1.0).contains(&value_linear) {
+                        return Err(err(ErrCode::InvalidArgument, "Volume must be 0…1"));
+                    }
+                    if self.gain == value_linear && self.volume_mode == mode {
+                        return Ok(());
+                    }
+                    if self.pipe.is_some()
+                        && (mode != VolumeMode::UsbHardware
+                            || self.volume_mode != mode
+                            || self.pipe.as_ref().is_some_and(|p| p.applied_volume != 1.))
+                    {
+                        self.reposition(None)?;
+                    }
+                    if let Some(p) = &mut self.pipe {
+                        p.applied_volume =
+                            apply_volume(&mut p.dsp, &mut p.route, mode, value_linear)?;
+                    }
+                    self.volume_mode = mode;
+                    self.gain = value_linear;
+                    Ok(())
+                }
+                _ => Err(err(
+                    ErrCode::InvalidArgument,
+                    "File/device commands must carry an owned descriptor",
+                )),
+            },
+            Action::Shutdown => Ok(()),
+        }
+    }
+    fn tick(&mut self) -> Result<bool, E> {
+        let Some(p) = &mut self.pipe else {
+            return Ok(false);
+        };
+        p.transition(&mut self.view.track_sequence);
+        if p.route.faulted() {
+            if self
+                .last_reopen
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
+                return Err(err(
+                    ErrCode::DeviceDisconnected,
+                    "Audio route disconnected repeatedly",
+                ));
+            }
+            self.last_reopen = Some(Instant::now());
+            if p.route.kind == ActiveSink::UsbUac {
+                self.usb = None;
+                if self.mode == OutputMode::UsbDirect {
+                    self.direct_unplugged = true;
+                }
+            }
+            self.reopen(None)?;
+            if self.direct_unplugged {
+                if let Some(p) = &mut self.pipe {
+                    p.route.warning = Some("USB disconnected; using Android output".into());
+                }
+            }
+            return Ok(true);
+        }
+        if self.view.ended {
+            return Ok(false);
+        }
+        let work = p.pump(&mut self.next, &self.cfg, self.quality)?;
+        let played = p.written();
+        let enough = p.produced.saturating_sub(played)
+            >= u64::from(p.route.format.sample_rate) / 25
+            || (p.eof && p.produced > 0);
+        if self.wanted && (p.started || enough) {
+            p.started = true;
+            p.route.clock.wanted.store(true, Ordering::Release);
+        }
+        if p.eof
+            && self.wanted
+            && played >= p.produced
+            && p.at == p.pending.len()
+            && p.boundary.is_none()
+        {
+            if let Some(t) = self.next.take() {
+                self.rebuild(t, 0, true)?;
+                self.view.track_sequence += 1;
+                return Ok(true);
+            }
+            self.park(true)?;
+            return Ok(true);
+        }
+        Ok(work)
+    }
+    fn current(&mut self) -> View {
+        let v = &mut self.view;
+        v.load_sequence = self.loads;
+        let s = &mut v.snapshot;
+        if let Some(p) = &self.pipe {
+            s.position_ms = p.position();
+            s.duration_ms = p.visible.duration;
+            let mut stages = p.dsp.stages();
+            stages.resampler = p.visible.fmt.sample_rate != p.route.format.sample_rate;
+            stages.software_volume |= p.applied_volume != 1.;
+            s.dsp_active_stages = stages;
+            s.applied_preamp_db = p.dsp.applied_preamp_db();
+            s.active_sink = Some(p.route.kind);
+            s.device_supported_rates.clone_from(&p.route.rates);
+            s.output_format = Some(p.route.format);
+            s.source_format = Some(p.visible.fmt.clone());
+            s.clipped_samples_count = p.clips;
+            s.underrun_count = p
+                .route
+                .clock
+                .shortages
+                .load(Ordering::Relaxed)
+                .saturating_sub(p.base_short)
+                + p.route.xruns().saturating_sub(p.base_xruns);
+            s.usb_hw_volume_db = p.route.volume_db();
+            v.warning = p.route.warning.clone().or_else(|| {
+                self.direct_unplugged
+                    .then(|| "USB disconnected; using Android output".to_string())
+            });
+            s.bit_perfect_status = bit_perfect_status(
+                s.source_format.as_ref(),
+                s.output_format,
+                p.visible.precision,
+                p.route.kind == ActiveSink::UsbUac,
+                stages,
+                s.applied_preamp_db,
+                p.route.clock.fading.load(Ordering::Acquire)
+                    || p.dsp.is_transitioning()
+                    || !p.started
+                    || p.boundary.is_some()
+                    || !self.wanted
+                    || v.ended,
+            );
+            if !v.ended {
+                s.state = if !self.wanted {
+                    EngineState::Paused
+                } else if !p.started {
+                    EngineState::Buffering
+                } else {
+                    EngineState::Playing
+                };
+            }
+        }
+        if let Some((visible, pos)) = &self.parked {
+            s.position_ms = *pos;
+            s.duration_ms = visible.duration;
+            s.source_format = Some(visible.fmt.clone());
+            s.output_format = None;
+            s.active_sink = None;
+            s.usb_hw_volume_db = None;
+            s.device_supported_rates.clear();
+            s.bit_perfect_status = BitPerfectStatus::Inactive(BitPerfectReason::UnverifiedRoute);
+            s.state = if v.ended {
+                EngineState::Idle
+            } else {
+                EngineState::Paused
+            };
+        }
+        v.clone()
+    }
+    fn fail(&mut self, e: E) {
+        if let Some(p) = self.pipe.take() {
+            p.route.fade_down();
+        }
+        self.wanted = false;
+        self.next = None;
+        self.parked = None;
+        self.view.ended = false;
+        self.view.snapshot = EngineSnapshot {
+            state: EngineState::Error,
+            last_error: Some(e),
+            ..EngineSnapshot::default()
+        };
+    }
+}
+pub(crate) fn worker(rx: Receiver<Action>, shared: Arc<RwLock<View>>) {
+    let mut p = Player::default();
+    let mut publish = Instant::now();
+    loop {
+        let cmd = match rx.try_recv() {
+            Ok(c) => Some(c),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => None,
+        };
+        let mut dirty = cmd.is_some();
+        if let Some(c) = cmd {
+            if matches!(c, Action::Shutdown) {
+                break;
+            }
+            if let Err(e) = p.action(c) {
+                p.fail(e)
+            }
+        }
+        let work = match p.tick() {
+            Ok(w) => w,
+            Err(e) => {
+                p.fail(e);
+                dirty = true;
+                false
+            }
+        };
+        if dirty || (work && p.pipe.is_none()) || publish.elapsed() >= Duration::from_millis(25) {
+            *shared.write().unwrap_or_else(|e| e.into_inner()) = p.current();
+            publish = Instant::now();
+        }
+        if !dirty && !work {
+            match rx.recv_timeout(if p.pipe.is_none() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(8)
+            }) {
+                Ok(Action::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(c) => {
+                    if let Err(e) = p.action(c) {
+                        p.fail(e)
+                    }
+                    *shared.write().unwrap_or_else(|e| e.into_inner()) = p.current();
+                }
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+    if let Some(p) = p.pipe.take() {
+        p.route.fade_down();
+    }
+}

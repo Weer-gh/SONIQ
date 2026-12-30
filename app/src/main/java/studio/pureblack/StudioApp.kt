@@ -22,6 +22,7 @@ class StudioApp : Application() {
     val art by lazy { Artwork(this) }
     val library by lazy { Library(this, dao, art, scope) }
     val output = MutableStateFlow(OutputState())
+    val engine by lazy { studio.pureblack.engine.EngineSettings(this) }
     val ready = MutableStateFlow(false)
 }
 

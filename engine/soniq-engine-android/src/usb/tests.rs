@@ -1,0 +1,247 @@
+use super::{
+    descriptor::{self, Range},
+    pcm::{pack, PacketClock},
+    UsbError,
+};
+fn config(parts: &[&[u8]]) -> Vec<u8> {
+    let mut v = vec![9, 2, 0, 0, 2, 1, 0, 0x80, 50];
+    for p in parts {
+        assert_eq!(p[0] as usize, p.len());
+        v.extend_from_slice(p);
+    }
+    let n = (v.len() as u16).to_le_bytes();
+    v[2..4].copy_from_slice(&n);
+    v
+}
+// Minimal class-compliant OUT-only fixtures, not a purported device capture.
+fn basic(feature: bool) -> Vec<u8> {
+    let mut list: Vec<&[u8]> = vec![
+        &[9, 4, 0, 0, 0, 1, 1, 0, 0],
+        &[9, 36, 1, 0, 1, 40, 0, 1, 1],
+        &[12, 36, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0],
+    ];
+    if feature {
+        list.extend([
+            &[10, 36, 6, 2, 1, 1, 3, 0, 0, 0][..],
+            &[9, 36, 3, 3, 1, 3, 0, 2, 0],
+        ]);
+    } else {
+        list.push(&[9, 36, 3, 3, 1, 3, 0, 1, 0]);
+    }
+    list.extend([
+        &[9, 4, 1, 0, 0, 1, 2, 0, 0][..],
+        &[9, 4, 1, 1, 1, 1, 2, 0, 0],
+        &[7, 36, 1, 1, 1, 1, 0],
+        &[11, 36, 2, 1, 2, 2, 16, 1, 0x80, 0xbb, 0],
+        &[9, 5, 1, 9, 192, 0, 1, 0, 0],
+        &[7, 37, 1, 1, 0, 0, 0],
+    ]);
+    config(&list)
+}
+fn uac2() -> Vec<u8> {
+    config(&[
+        &[8, 11, 0, 2, 1, 0, 32, 0],
+        &[9, 4, 0, 0, 0, 1, 1, 32, 0],
+        &[9, 36, 1, 0, 2, 1, 64, 0, 0],
+        &[8, 36, 10, 5, 3, 7, 0, 0],
+        &[17, 36, 2, 1, 1, 1, 0, 5, 2, 3, 0, 0, 0, 0, 0, 0, 0],
+        &[18, 36, 6, 2, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[12, 36, 3, 3, 1, 3, 0, 2, 5, 0, 0, 0],
+        &[9, 4, 1, 0, 0, 1, 2, 32, 0],
+        &[9, 4, 1, 1, 2, 1, 2, 32, 0],
+        &[16, 36, 1, 1, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0],
+        &[6, 36, 2, 1, 3, 24],
+        &[7, 5, 1, 5, 0x28, 1, 1],
+        &[8, 37, 1, 0, 0, 0, 0, 0],
+        &[7, 5, 0x81, 17, 4, 0, 4],
+    ])
+}
+#[test]
+fn uac1_single_rate_and_optional_volume() {
+    for feature in [true, false] {
+        let a = descriptor::parse(&basic(feature)).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].feature, feature.then_some(2));
+        let f = descriptor::choose(&a, 44100, 2, 16, false).unwrap();
+        assert_eq!(
+            (f.rate, f.channels, f.bits, f.slot_bytes),
+            (48000, 2, 16, 2)
+        );
+        assert!(a[0].rate_control);
+    }
+}
+#[test]
+fn uac2_high_speed_clock_and_feedback() {
+    let mut a = descriptor::parse(&uac2()).unwrap();
+    assert_eq!(a[0].clock, Some(5));
+    assert!(a[0].clock_writable);
+    assert_eq!(a[0].feedback.unwrap().address, 0x81);
+    assert_eq!(a[0].feature, Some(2));
+    let rates = [
+        44100u32, 48000, 88200, 96000, 176400, 192000, 352800, 384000,
+    ];
+    let mut reply = vec![8, 0];
+    for r in rates {
+        reply.extend(r.to_le_bytes());
+        reply.extend(r.to_le_bytes());
+        reply.extend([0; 4]);
+    }
+    a[0].rates = descriptor::clock_ranges(&reply).unwrap();
+    for r in rates {
+        assert_eq!(descriptor::choose(&a, r, 2, 24, true).unwrap().rate, r);
+    }
+    assert_eq!(
+        descriptor::choose(&a, 32000, 2, 24, true).unwrap().rate,
+        96000
+    );
+    a[0].data.max_packet = 32;
+    assert!(descriptor::choose(&a, 384000, 2, 24, true).is_err());
+    assert!(descriptor::clock_ranges(&reply[..8]).is_err());
+}
+#[test]
+fn ambiguous_usb_audio_never_fabricates_pcm_support() {
+    let mut bytes = uac2();
+    let idx = bytes
+        .windows(7)
+        .position(|w| w == [7, 5, 0x81, 17, 4, 0, 4])
+        .unwrap();
+    bytes[idx + 3] = 0x21;
+    assert_eq!(
+        descriptor::parse(&bytes).unwrap_err(),
+        UsbError::Unsupported
+    );
+    let mut bytes = basic(true);
+    let n = bytes.windows(4).position(|w| w == [9, 5, 1, 9]).unwrap();
+    bytes[n + 2] = 0x81;
+    assert_eq!(
+        descriptor::parse(&bytes).unwrap_err(),
+        UsbError::Unsupported
+    );
+    let mut bytes = basic(true);
+    bytes[9] = 0;
+    assert_eq!(
+        descriptor::parse(&bytes).unwrap_err(),
+        UsbError::MalformedDescriptor
+    );
+}
+#[test]
+fn truncated_descriptors_do_not_panic() {
+    let source = uac2();
+    for n in 9..source.len() {
+        let mut d = source[..n].to_vec();
+        d[2..4].copy_from_slice(&(n as u16).to_le_bytes());
+        let _ = descriptor::parse(&d);
+    }
+    for n in 9..source.len() {
+        let mut d = source.clone();
+        d[n] = 255;
+        let _ = descriptor::parse(&d);
+    }
+}
+#[test]
+fn pcm_little_endian_and_clipping() {
+    for bits in [16, 24, 32] {
+        let n = bits as usize / 8;
+        let mut out = vec![99; 5 * n];
+        assert!(pack(&[-2., 0., 1., 0.5, f32::NAN], &mut out, bits, n as u8));
+        let mut neg = vec![0; n];
+        neg[n - 1] = 0x80;
+        let mut pos = vec![255; n];
+        pos[n - 1] = 0x7f;
+        let mut half = vec![0; n];
+        half[n - 1] = 0x40;
+        assert_eq!(&out[..n], neg);
+        assert_eq!(&out[n..2 * n], vec![0; n]);
+        assert_eq!(&out[2 * n..3 * n], pos);
+        assert_eq!(&out[3 * n..4 * n], half);
+        assert_eq!(&out[4 * n..], vec![0; n]);
+    }
+    assert!(!pack(&[0.], &mut [0; 2], 24, 3));
+    let mut pad = [0; 4];
+    assert!(pack(&[1.], &mut pad, 24, 4));
+    assert_eq!(pad, [0, 255, 255, 127]);
+}
+#[test]
+fn packet_clock_no_drift_and_feedback_units() {
+    let mut f = PacketClock::new(44100, 1000, false);
+    assert_eq!((0..10000).map(|_| f.frames()).sum::<usize>(), 441000);
+    let mut f = PacketClock::new(48000, 1000, false);
+    assert!(f.feedback(&[0, 0, 12]));
+    assert_eq!(f.frames(), 48);
+    assert!(!f.feedback(&[0, 0, 0]));
+    let mut h = PacketClock::new(48000, 500, true);
+    assert!(!h.feedback(&[0, 0, 12]));
+    assert!(h.feedback(&[0, 0, 6, 0]));
+    assert_eq!(h.frames(), 24);
+    let r = Range {
+        lo: 8000,
+        hi: 192000,
+        step: 8000,
+    };
+    assert!(r.candidates(32000).contains(&32000));
+    assert!(!r.candidates(44100).contains(&44100));
+}
+#[test]
+fn hardware_descriptor_snapshots() {
+    let yuki = include_bytes!("fixtures/yuki-uac2.bin");
+    let mut alts = descriptor::parse(yuki).unwrap();
+    // Raw DSD alt 4 must never be treated as PCM.
+    assert_eq!(
+        alts.iter()
+            .map(|a| (a.alt, a.slot, a.bits))
+            .collect::<Vec<_>>(),
+        vec![(1, 2, 16), (2, 3, 24), (3, 4, 32)]
+    );
+    assert!(alts.iter().all(|a| a.feature == Some(3)
+        && a.clock == Some(5)
+        && a.feedback.unwrap().address == 0x81));
+    let advertised = [
+        44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000, 256000, 352800, 384000, 512000,
+        705600, 768000,
+    ];
+    for a in &mut alts {
+        a.rates = advertised
+            .iter()
+            .map(|&r| Range {
+                lo: r,
+                hi: r,
+                step: 0,
+            })
+            .collect();
+    }
+    for hz in advertised {
+        let f = descriptor::choose(&alts, hz, 2, 24, true).unwrap();
+        assert_eq!((f.rate, f.bits), (hz, 24));
+    }
+    let dock = descriptor::parse(include_bytes!("fixtures/thinkpad-uac1.bin")).unwrap();
+    assert_eq!(dock.len(), 1);
+    let a = &dock[0];
+    assert_eq!(
+        (a.as_iface, a.data.address, a.bits, a.channels),
+        (2, 1, 16, 2)
+    );
+    assert!(a.feature.is_none());
+    assert_eq!(a.rates.len(), 5);
+    assert_eq!(
+        descriptor::parse(include_bytes!("fixtures/cm108-capture.bin")).unwrap_err(),
+        UsbError::Unsupported
+    );
+}
+#[test]
+fn actual_48_only_headset() {
+    // Two AC functions reuse terminal IDs; association must follow the UAC1 header's
+    // listed streaming interfaces rather than the first terminal in the configuration.
+    let a = descriptor::parse(include_bytes!("fixtures/jbl-48-only.bin")).unwrap();
+    assert_eq!(a.len(), 2);
+    assert!(a.iter().all(|s| s.bits == 16
+        && s.rates
+            == [Range {
+                lo: 48000,
+                hi: 48000,
+                step: 0
+            }]));
+    assert_eq!(
+        descriptor::choose(&a, 44100, 2, 16, false).unwrap().rate,
+        48000
+    );
+}

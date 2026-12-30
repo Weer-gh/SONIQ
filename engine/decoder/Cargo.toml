@@ -1,0 +1,10 @@
+[package]
+name = "decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+symphonia = { version = "=0.6.1", default-features = false, features = ["flac", "mp3", "pcm", "wav", "vorbis", "ogg", "all-meta"] }
+symphonia-codec-wavpack = "=0.1.1"

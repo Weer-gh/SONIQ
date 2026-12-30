@@ -128,7 +128,7 @@ class Artwork(private val context: Context) {
         val f = t.art?.let(::file) ?: return null
         if (!f.exists()) runCatching {
             val uri = Uri.parse(t.uri)
-            val bytes = if (t.codec == "MP3") context.metadata(uri) { it.embeddedPicture }
+            val bytes = if (t.codec != "FLAC") context.metadata(uri) { it.embeddedPicture }
                 else context.contentResolver.openInputStream(uri)?.use { Flac.read(it).cover }
             if (bytes != null) store(bytes)
             if (!f.exists()) {
@@ -232,8 +232,8 @@ class Library(private val context: Context, private val dao: Catalog, private va
         val base = MediaStore.Audio.Media.getContentUri(volume)
         val columns = mutableListOf("_id", "_display_name", "_size", "date_modified", "date_added", "title", "artist", "album", "duration", "year", "track")
         if (Build.VERSION.SDK_INT >= 30) columns += listOf("album_artist", "genre", "generation_modified")
-        return requireNotNull(resolver.query(base, columns.toTypedArray(), "(mime_type LIKE ? OR _display_name LIKE ? OR mime_type = ? OR _display_name LIKE ?)",
-            arrayOf("%flac%", "%.flac", "audio/mpeg", "%.mp3"), null)).use { cursor ->
+        return requireNotNull(resolver.query(base, columns.toTypedArray(), "(mime_type LIKE ? OR _display_name LIKE ? OR mime_type = ? OR _display_name LIKE ? OR _display_name LIKE ? OR _display_name LIKE ? OR _display_name LIKE ? OR _display_name LIKE ?)",
+            arrayOf("%flac%", "%.flac", "audio/mpeg", "%.mp3", "%.wav", "%.ogg", "%.oga", "%.wv"), null)).use { cursor ->
             fun field(key: String): String? = cursor.getColumnIndex(key).takeIf { it >= 0 }?.let { cursor.getString(it) }
                 ?.takeIf { it.isNotBlank() && it != "<unknown>" }
             buildList {
@@ -244,12 +244,12 @@ class Library(private val context: Context, private val dao: Catalog, private va
             }
         }
     }
-    private fun readMp3(c: Candidate): Track {
+    private fun readAndroidAudio(c: Candidate): Track {
         val extractor = MediaExtractor()
         val format = try {
             extractor.setDataSource(context, c.uri, null)
             (0 until extractor.trackCount).map(extractor::getTrackFormat)
-                .first { it.getString(MediaFormat.KEY_MIME) == "audio/mpeg" }
+                .first { it.getString(MediaFormat.KEY_MIME) in setOf("audio/mpeg","audio/raw","audio/vorbis") }
         } finally { extractor.release() }
         return context.metadata(c.uri) { reader ->
             fun tag(key: Int) = reader.extractMetadata(key)?.takeIf { it.isNotBlank() }
@@ -262,16 +262,22 @@ class Library(private val context: Context, private val dao: Catalog, private va
                 tag(Metadata.METADATA_KEY_GENRE) ?: c.genre, ordinal(tag(Metadata.METADATA_KEY_DISC_NUMBER)),
                 ordinal(tag(Metadata.METADATA_KEY_CD_TRACK_NUMBER)), tag(Metadata.METADATA_KEY_DURATION)?.toLongOrNull() ?: c.ms,
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE), null, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
-                reader.embeddedPicture?.let(covers::store), codec = "MP3")
+                reader.embeddedPicture?.let(covers::store), codec = when (format.getString(MediaFormat.KEY_MIME)) { "audio/raw" -> "WAV"; "audio/vorbis" -> "Vorbis"; else -> "MP3" })
         }
     }
     private fun read(c: Candidate): Track {
         val info = requireNotNull(resolver.openInputStream(c.uri)).buffered().use { input ->
             input.mark(4)
-            val flac = java.io.DataInputStream(input).readInt() == 0x664c6143
+            val magic = java.io.DataInputStream(input).readInt()
             input.reset()
-            if (flac) Flac.read(input) else null
-        } ?: return readMp3(c)
+            if (magic == 0x7776706b) { // "wvpk"; WavPack is not exposed by every Android extractor.
+                val artist = c.artist ?: "Неизвестный исполнитель"; val album = c.album ?: "Без альбома"
+                val aa = c.albumArtist ?: artist
+                return Track(c.uri.toString(),c.source,c.stamp,c.added,c.title ?: c.name.substringBeforeLast('.'),
+                    artist,album,aa,albumId(album,aa),c.year,c.genre,null,c.track,c.ms,null,null,null,null,codec = "WavPack")
+            }
+            if (magic == 0x664c6143) Flac.read(input) else null
+        } ?: return readAndroidAudio(c)
         val t = info.tags
         val artist = t["ARTIST"] ?: c.artist ?: "Неизвестный исполнитель"
         val aa = t["ALBUMARTIST"] ?: t["ALBUM ARTIST"] ?: if (t["COMPILATION"] == "1") "Разные исполнители" else c.albumArtist ?: artist

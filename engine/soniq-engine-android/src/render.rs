@@ -1,0 +1,76 @@
+//! The only code shared with the real-time sink callbacks. No decoder, JVM,
+//! OS calls, allocation, mutex, device management or destruction on this path.
+use ring_buffer::Consumer;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
+    Arc,
+};
+
+#[derive(Default)]
+pub(crate) struct Clock {
+    pub wanted: AtomicBool,
+    pub quiet: AtomicBool,
+    pub fading: AtomicBool,
+    pub eof: AtomicBool,
+    pub disconnected: AtomicBool,
+    pub rendered: AtomicU64,
+    pub shortages: AtomicU64,
+    pub rate: AtomicU32,
+}
+pub(crate) struct Render {
+    reader: Consumer,
+    pub shared: Arc<Clock>,
+    channels: usize,
+    gain: f32,
+}
+impl Render {
+    pub fn new(reader: Consumer, shared: Arc<Clock>, channels: usize) -> Self {
+        shared.quiet.store(true, Release);
+        Self {
+            reader,
+            shared,
+            channels,
+            gain: 0.,
+        }
+    }
+    pub fn fill(&mut self, out: &mut [f32]) {
+        let want = self.shared.wanted.load(Acquire);
+        let channels = self.channels;
+        let rate = self.shared.rate.load(Relaxed).max(1000);
+        let step = 100.0 / rate as f32; // 10 ms linear envelope
+        let n = if want {
+            out.len()
+        } else {
+            out.len().min((self.gain / step).ceil() as usize * channels)
+        };
+        let got = if n == 0 {
+            0
+        } else {
+            self.reader.read(&mut out[..n])
+        };
+        out[got..].fill(0.);
+        if want && got < n && !self.shared.eof.load(Acquire) {
+            self.shared.shortages.fetch_add(1, Relaxed);
+        }
+        if (want && self.gain < 1.) || (!want && self.gain > 0.) {
+            for frame in out[..n].chunks_mut(channels) {
+                self.gain = if want {
+                    (self.gain + step).min(1.)
+                } else {
+                    (self.gain - step).max(0.)
+                };
+                for s in frame {
+                    *s *= self.gain;
+                }
+            }
+        }
+        // Never advance media time for inserted silence, whether paused or starved.
+        self.shared
+            .rendered
+            .fetch_add((got / channels) as u64, Release);
+        self.shared
+            .fading
+            .store(self.gain > 0. && self.gain < 1., Release);
+        self.shared.quiet.store(!want && self.gain <= 0., Release);
+    }
+}

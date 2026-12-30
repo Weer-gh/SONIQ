@@ -1,0 +1,10 @@
+[package]
+name = "engine-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-neutral SONIQ control-plane and diagnostic contracts"
+[dependencies]
+serde.workspace = true
+[dev-dependencies]
+serde_json.workspace = true
