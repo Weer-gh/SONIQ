@@ -62,6 +62,16 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
           unzip -p "$apk" assets/soniq-engine-licenses/libusb-COPYING.txt | grep 'GNU LESSER GENERAL PUBLIC LICENSE' >/dev/null
           unzip -p "$apk" assets/soniq-engine-licenses/toolchain/RUST-VERSION.txt
+      - name: Bundle matching source including vendored native dependencies
+        run: bash engine/bundle-source.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soniq-engine-debug
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            build/soniq-corresponding-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - name: Run actual Android JNI smoke test without a USB DAC
         timeout-minutes: 18
         shell: bash
@@ -74,9 +84,22 @@ jobs:
           adb_bin="$ANDROID_HOME/platform-tools/adb"
           test -x "$adb_bin"
           "$adb_bin" start-server
-          echo no | "$sdk/avdmanager" create avd --name soniq_ci -k "$image" --force
+          # Isolate AVD lookup without changing Gradle's signing keystore or adb's user keys.
+          state="$RUNNER_TEMP/soniq-android-user"
+          avds="$RUNNER_TEMP/soniq-ci-avds"
+          name=soniq_ci
+          mkdir -p "$state" "$avds"
+          avd_env=(env "ANDROID_USER_HOME=$state" "ANDROID_EMULATOR_HOME=$state" "ANDROID_AVD_HOME=$avds")
+          avd_path="$avds/$name.avd"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          echo no | "${avd_env[@]}" "$sdk/avdmanager" create avd --name "$name" --path "$avd_path" --package "$image" --force
+          test -s "$avd_path/config.ini"
+          # The CLI (Java) and emulator can otherwise choose different default AVD index homes.
+          printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$avd_path" > "$avds/$name.ini"
+          "${avd_env[@]}" "$emulator" -list-avds | grep -Fx "$name"
+          test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -avd soniq_ci -port 5554 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          "${avd_env[@]}" "$emulator" -avd "$name" -port 5554 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emu=$!
           cleanup_emulator() {
             status=$?
@@ -97,13 +120,3 @@ jobs:
           done
           "$adb_bin" -s "$ANDROID_SERIAL" shell input keyevent 82
           ./gradlew --no-daemon :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=studio.pureblack.EngineBridgeTest
-      - name: Bundle matching source including vendored native dependencies
-        run: bash engine/bundle-source.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: soniq-engine-debug
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            build/soniq-corresponding-source.tar.gz
-          if-no-files-found: error
-          retention-days: 7
