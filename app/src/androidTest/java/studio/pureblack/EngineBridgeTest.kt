@@ -5,7 +5,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.*
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import studio.pureblack.engine.*
@@ -22,7 +21,7 @@ class EngineBridgeTest {
         assertEquals(DspOptions(),DspOptions.read(DspOptions().json()))
     }
     @Test fun loadSilenceViaBorrowedFdAndReadActualSource() {
-        assumeTrue("Legacy-only APK",NativeBindings.available)
+        assertTrue("Native engine must load: ${NativeBindings.loadError}", NativeBindings.available)
         val ctx=InstrumentationRegistry.getInstrumentation().targetContext
         val wav=File.createTempFile("soniq-test",".wav",ctx.cacheDir)
         // 1 second of silence, mono 16-bit. No copyrighted audio or device volume changes.
