@@ -5,7 +5,19 @@ import androidx.annotation.Keep
 /** Stable JNI ABI. Native code duplicates both kinds of borrowed file descriptor before returning. */
 @Keep
 object NativeBindings {
-    val available: Boolean by lazy { runCatching { System.loadLibrary("soniq_engine_android") }.isSuccess }
+    val loadError: String? by lazy {
+        try {
+            System.loadLibrary("soniq_engine_android")
+            null
+        } catch (e: UnsatisfiedLinkError) {
+            android.util.Log.e("SoniqEngine", "Cannot load native audio engine", e)
+            e.message ?: e.javaClass.simpleName
+        } catch (e: SecurityException) {
+            android.util.Log.e("SoniqEngine", "Native engine load not allowed", e)
+            e.message ?: e.javaClass.simpleName
+        }
+    }
+    val available: Boolean get() = loadError == null
     @JvmStatic external fun nCreate(): Long
     @JvmStatic external fun nDestroy(h: Long)
     @JvmStatic external fun nCommand(h: Long, json: String): String?
