@@ -182,7 +182,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         val was=prefs.options.value.volume
         val step=(VolumeScale.position(was).roundToInt()+delta).coerceIn(0,VolumeScale.STEPS)
         beforeMute=0f
-        prefs.change { it.copy(volume=VolumeScale.gain(step)) }
+        prefs.change { it.copy(volume=VolumeScale.gain(step.toFloat())) }
         invalidateState()
     }
     override fun handleIncreaseDeviceVolume(flags:Int)=done { adjustUsb(1) }
