@@ -267,3 +267,28 @@ fn new_timeline_waits_for_current_pause_acknowledgement() {
     cb.fill(&mut [0.; 128]);
     assert_eq!(clock.rendered.load(Ordering::Acquire), anchor + 128);
 }
+
+#[test]
+fn auto_with_failed_attached_dac_does_not_open_local_sink() {
+    let n = Native::new();
+    let wav = Wav::new(24000);
+    n.cmd(r#"{"type":"SetOutputMode","mode":"Auto"}"#);
+    // A fake fd stands for a granted descriptor whose USB open fails. The
+    // host route deliberately cannot open USB; its policy is shared with Android.
+    submit(
+        n.0,
+        Action::Attach(File::open("/dev/null").unwrap().into(), 9),
+    )
+    .unwrap();
+    submit(n.0, Action::Load(Source::Path(wav.0.clone()), 0, true)).unwrap();
+    let failed = n.wait(|v| v.snapshot.state == EngineState::Error);
+    assert!(failed.snapshot.active_sink.is_none());
+    assert!(failed.snapshot.last_error.is_some());
+    n.cmd(r#"{"type":"DetachUsbDevice","device_id":9}"#);
+    submit(n.0, Action::Load(Source::Path(wav.0.clone()), 0, true)).unwrap();
+    n.wait(|v| {
+        v.load_sequence == 2
+            && v.snapshot.state == EngineState::Playing
+            && v.snapshot.active_sink == Some(engine_api::ActiveSink::OboeAAudio)
+    });
+}

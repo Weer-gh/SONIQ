@@ -56,6 +56,13 @@ fn usb_failure(stage: &str, e: crate::usb::UsbError) -> E {
     };
     err(code, format!("USB {stage}: {e}"))
 }
+#[cfg(any(target_os = "android", test))]
+fn requires_usb(mode: OutputMode, attached: bool) -> bool {
+    // Auto with no granted descriptor is a deliberate Android route choice.
+    // With an attached DAC, an opening/negotiation failure must not play the
+    // same request on the phone speaker while a detach notification is pending.
+    mode == OutputMode::UsbDirect || (mode == OutputMode::Auto && attached)
+}
 impl Route {
     pub fn open(
         src: &SourceFormat,
@@ -71,64 +78,54 @@ impl Route {
         #[cfg(target_os = "android")]
         {
             use std::os::fd::AsFd;
-            let mut warning = None;
-            if matches!(mode, OutputMode::UsbDirect | OutputMode::Auto) {
-                if let Some(usb) = usb {
-                    let result = (|| -> Result<Self, E> {
-                        let device = crate::usb::UsbDevice::open(usb.fd.as_fd())
-                            .map_err(|e| usb_failure("open", e))?;
-                        let fmt = device
-                            .negotiate(src.sample_rate, src.channels, src.bit_depth.unwrap_or(16))
-                            .map_err(|e| usb_failure("negotiate", e))?;
-                        let (clock, writer, mut render) = wire(fmt.rate, src.channels)?;
-                        let stream = device
-                            .start(
-                                src.sample_rate,
-                                src.channels,
-                                src.bit_depth.unwrap_or(16),
-                                Box::new(move |out| render.fill(out)),
-                            )
-                            .map_err(|e| usb_failure("start", e))?;
-                        if stream.rate() != fmt.rate || stream.bits() != fmt.bits {
-                            return Err(err(
-                                ErrCode::SinkUnavailable,
-                                "USB actual format differs from negotiation",
-                            ));
-                        }
-                        let format = match (fmt.bits, fmt.slot_bytes) {
-                            (16, 2) => SampleFormat::I16,
-                            (24, 3) => SampleFormat::I24Packed,
-                            (32, 4) | (24, 4) => SampleFormat::I32,
-                            _ => {
-                                return Err(err(
-                                    ErrCode::UnsupportedFormat,
-                                    "Noncanonical USB PCM format",
-                                ))
-                            }
-                        };
-                        Ok(Self {
-                            clock,
-                            writer,
-                            format: OutputFormat {
-                                sample_rate: fmt.rate,
-                                channels: src.channels,
-                                sample_format: format,
-                            },
-                            rates: stream.rates().to_vec(),
-                            kind: ActiveSink::UsbUac,
-                            warning: None,
-                            volume_warning: None,
-                            sink: Sink::Usb(stream),
-                        })
-                    })();
-                    match result {
-                        Ok(route) => return Ok(route),
-                        Err(e) if mode == OutputMode::UsbDirect => return Err(e),
-                        Err(e) => warning = Some(e.to_string()),
-                    }
-                } else if mode == OutputMode::UsbDirect {
-                    return Err(err(ErrCode::UsbPermissionMissing, "No permitted USB DAC"));
+            if requires_usb(mode, usb.is_some()) {
+                let usb =
+                    usb.ok_or_else(|| err(ErrCode::UsbPermissionMissing, "No permitted USB DAC"))?;
+                let device = crate::usb::UsbDevice::open(usb.fd.as_fd())
+                    .map_err(|e| usb_failure("open", e))?;
+                let fmt = device
+                    .negotiate(src.sample_rate, src.channels, src.bit_depth.unwrap_or(16))
+                    .map_err(|e| usb_failure("negotiate", e))?;
+                let (clock, writer, mut render) = wire(fmt.rate, src.channels)?;
+                let stream = device
+                    .start(
+                        src.sample_rate,
+                        src.channels,
+                        src.bit_depth.unwrap_or(16),
+                        Box::new(move |out| render.fill(out)),
+                    )
+                    .map_err(|e| usb_failure("start", e))?;
+                if stream.rate() != fmt.rate || stream.bits() != fmt.bits {
+                    return Err(err(
+                        ErrCode::SinkUnavailable,
+                        "USB actual format differs from negotiation",
+                    ));
                 }
+                let format = match (fmt.bits, fmt.slot_bytes) {
+                    (16, 2) => SampleFormat::I16,
+                    (24, 3) => SampleFormat::I24Packed,
+                    (32, 4) | (24, 4) => SampleFormat::I32,
+                    _ => {
+                        return Err(err(
+                            ErrCode::UnsupportedFormat,
+                            "Noncanonical USB PCM format",
+                        ))
+                    }
+                };
+                return Ok(Self {
+                    clock,
+                    writer,
+                    format: OutputFormat {
+                        sample_rate: fmt.rate,
+                        channels: src.channels,
+                        sample_format: format,
+                    },
+                    rates: stream.rates().to_vec(),
+                    kind: ActiveSink::UsbUac,
+                    warning: None,
+                    volume_warning: None,
+                    sink: Sink::Usb(stream),
+                });
             }
             let mut last = None;
             for api in [oboe::AudioApi::AAudio, oboe::AudioApi::OpenSLES] {
@@ -145,7 +142,7 @@ impl Route {
                             },
                             kind: o.kind,
                             rates: vec![],
-                            warning,
+                            warning: None,
                             volume_warning: None,
                             sink: Sink::Oboe(o),
                         })
@@ -159,8 +156,7 @@ impl Route {
         }
         #[cfg(all(not(target_os = "android"), test))]
         {
-            let _ = usb;
-            if mode == OutputMode::UsbDirect {
+            if requires_usb(mode, usb.is_some()) {
                 return Err(err(ErrCode::UsbPermissionMissing, "No USB in host tests"));
             }
             let (clock, writer, mut render) = wire(src.sample_rate, src.channels)?;
