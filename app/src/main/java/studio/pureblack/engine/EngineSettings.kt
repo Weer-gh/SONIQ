@@ -39,7 +39,7 @@ data class EngineOptions(val mode: EngineMode = EngineMode.LegacyMedia3, val dsp
     val volumeMode: LevelMode = LevelMode.SystemPassthrough, val volume: Float = 1f, val quality: String = "Balanced",
     val profileName: String? = null, val usbProfile: Boolean = false)
 internal fun EngineOptions.selectMode(next: EngineMode): EngineOptions =
-    if (next != mode && (next == EngineMode.UsbDirect || next == EngineMode.Auto) && !usbProfile)
+    if (next != mode && next == EngineMode.UsbDirect && !usbProfile)
         copy(mode=next, volumeMode=LevelMode.Software, volume=minOf(volume,VolumeScale.NEW_USB_GAIN))
     else copy(mode=next)
 internal fun EngineOptions.selectVolumeMode(next: LevelMode): EngineOptions {
@@ -64,13 +64,25 @@ class EngineSettings(context: Context) {
                     .putString("legacy-direct-mode",disk.getString("volume-mode",null))
             edit.apply()
         }
+        if (!disk.contains("local-mode")) {
+            val knownLocal=oldMode==EngineMode.Oboe || oldMode==EngineMode.LegacyMedia3
+            disk.edit().putString("local-mode",if (knownLocal) savedMode("volume-mode",LevelMode.SystemPassthrough).name else LevelMode.SystemPassthrough.name)
+                .putFloat("local-gain",if (knownLocal) disk.getFloat("volume",1f) else 1f).apply()
+        }
+    }
+    // Auto with no descriptor is the Android path, not a nearly muted USB output. Keep
+    // this local preference separate from a DAC (including in-flight attachment).
+    private fun localBootstrap(): Pair<LevelMode,Float> {
+        val mode=savedMode("local-mode",LevelMode.SystemPassthrough).let { if (it==LevelMode.UsbHardware) LevelMode.Software else it }
+        return mode to disk.getFloat("local-gain",1f).coerceIn(0f,1f)
     }
     private var profileKey: String? = null
     private val mutable = MutableStateFlow(runCatching {
-        val usb = oldMode == EngineMode.UsbDirect || oldMode == EngineMode.Auto
+        val usb = oldMode == EngineMode.UsbDirect
+        val local=localBootstrap()
         EngineOptions(oldMode,DspOptions.read(JSONObject(disk.getString("dsp",null) ?: "{}")),
-            if (usb) LevelMode.Software else savedMode("volume-mode",LevelMode.SystemPassthrough),
-            if (usb) VolumeScale.NEW_USB_GAIN else disk.getFloat("volume",1f).coerceIn(0f,1f),
+            if (usb) LevelMode.Software else local.first,
+            if (usb) VolumeScale.NEW_USB_GAIN else local.second,
             if (disk.getString("quality","Balanced")=="High") "High" else "Balanced")
     }.getOrDefault(EngineOptions()))
     val options = mutable.asStateFlow()
@@ -79,11 +91,20 @@ class EngineSettings(context: Context) {
     /** Main thread. Change unit/mode for this particular output only. */
     fun change(edit: (EngineOptions) -> EngineOptions) {
         val old = mutable.value
-        val next = edit(old)
+        val selected = edit(old)
+        val next = if (selected.mode==EngineMode.UsbDirect && selected.mode!=old.mode && !old.usbProfile) {
+            profileKey=null // a pending Direct adjustment must not overwrite the previous speaker/Bluetooth profile
+            selected.copy(profileName=null)
+        } else if (old.mode==EngineMode.UsbDirect && selected.mode==EngineMode.Auto && !old.usbProfile) {
+            val local=localBootstrap()
+            selected.copy(volumeMode=local.first,volume=local.second)
+        } else selected
         val store = disk.edit().putString("mode",next.mode.name).putString("dsp",next.dsp.json().toString())
             .putString("quality",next.quality)
         if (next.mode==old.mode && (next.volume!=old.volume || next.volumeMode!=old.volumeMode)) {
             val key=profileKey
+            if (!next.usbProfile && next.mode!=EngineMode.UsbDirect)
+                store.putString("local-mode",next.volumeMode.name).putFloat("local-gain",next.volume)
             if (key!=null) store.putFloat("v:$key",next.volume).putString("m:$key", next.volumeMode.name)
             else if (!next.usbProfile && next.mode !in setOf(EngineMode.Auto,EngineMode.UsbDirect))
                 store.putFloat("volume",next.volume).putString("volume-mode",next.volumeMode.name)

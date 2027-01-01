@@ -98,7 +98,13 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private fun command(type: String, data: JSONObject = JSONObject()): String? =
         NativeBindings.nCommand(handle,data.put("type",type).toString())
     private fun sendLevel(o: EngineOptions): Boolean {
-        val err = command("SetVolume",JSONObject().put("mode",o.volumeMode.name).put("value_linear",o.volume.toDouble()))
+        // Defense in depth: System unity must never reach an owned USB fd (including Auto
+        // where the next track can reopen it without any new Kotlin mode notification).
+        val guardUsb=(o.usbProfile || o.mode==EngineMode.UsbDirect || activeUsb || usb?.attached==true) &&
+            o.volumeMode==LevelMode.SystemPassthrough
+        val mode=if (guardUsb) LevelMode.Software else o.volumeMode
+        val gain=if (guardUsb) minOf(o.volume,VolumeScale.NEW_USB_GAIN) else o.volume
+        val err = command("SetVolume",JSONObject().put("mode",mode.name).put("value_linear",gain.toDouble()))
         if (err != null) issue = err
         return err==null
     }
@@ -126,6 +132,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             if (!sendLevel(options)) { setPlaying(false); return }
         }
         if (changing) {
+            lastLocalDevice=-1
             command("SetOutputMode", JSONObject().put("mode",options.mode.name))?.let { issue = it }
             if (options.mode in setOf(EngineMode.Auto,EngineMode.UsbDirect) && usb==null) {
                 val host = UsbHostController(ctx, { fd,id,name,key ->

@@ -12,6 +12,27 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class EngineVolumeProfileTest {
+    @Test fun automaticWithoutDacUsesSystemBeforeAndAfterDirectSelection() {
+        val base=InstrumentationRegistry.getInstrumentation().targetContext
+        val isolated="auto-volume-"+UUID.randomUUID()
+        val ctx=object:ContextWrapper(base) {
+            override fun getSharedPreferences(name:String,mode:Int)=base.getSharedPreferences(isolated,mode)
+        }
+        try {
+            val settings=EngineSettings(ctx)
+            settings.change { it.selectMode(EngineMode.Auto) }
+            assertEquals(LevelMode.SystemPassthrough,settings.options.value.volumeMode)
+            assertEquals(LevelMode.SystemPassthrough,EngineSettings(ctx).options.value.volumeMode)
+            assertEquals(VolumeScale.NEW_USB_GAIN,settings.useProfile("dac","DAC",true).volume,0f)
+            settings.change { it.selectMode(EngineMode.UsbDirect) }; settings.change { it.selectMode(EngineMode.Auto) }
+            assertEquals(LevelMode.Software,settings.options.value.volumeMode)
+            // Physically detached: do not raise on detach itself, only on explicit switch without DAC.
+            settings.forgetRoute(); assertEquals(VolumeScale.NEW_USB_GAIN,settings.options.value.volume,0f)
+            settings.change { it.selectMode(EngineMode.UsbDirect) }; settings.change { it.selectMode(EngineMode.Auto) }
+            assertEquals(LevelMode.SystemPassthrough,settings.options.value.volumeMode)
+            assertEquals(1f,settings.options.value.volume,0f)
+        } finally { base.deleteSharedPreferences(isolated) }
+    }
     @Test fun migratedDacAndNewDacRemainIndependentAfterRestart() {
         val base=InstrumentationRegistry.getInstrumentation().targetContext
         val isolated="temp-engine-"+UUID.randomUUID()

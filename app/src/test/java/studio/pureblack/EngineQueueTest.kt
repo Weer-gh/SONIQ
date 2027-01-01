@@ -11,7 +11,9 @@ class EngineQueueTest {
         assertEquals(LevelMode.Software,first.volumeMode)
         assertEquals(VolumeScale.NEW_USB_GAIN,first.volume,0f)
         assertEquals(.001f,EngineOptions(volume=.001f).selectMode(EngineMode.Auto).volume,0f)
-        assertEquals(first.volumeMode,first.selectMode(EngineMode.Auto).volumeMode)
+        assertEquals(LevelMode.SystemPassthrough, EngineOptions().selectMode(EngineMode.Auto).volumeMode)
+        assertEquals(.02f, EngineOptions(mode=EngineMode.Oboe,volumeMode=LevelMode.Software,volume=.02f).selectMode(EngineMode.Auto).volume,0f)
+        assertEquals(first.volumeMode,first.copy(usbProfile=true).selectMode(EngineMode.Auto).volumeMode)
         assertEquals(LevelMode.SystemPassthrough,EngineOptions().selectMode(EngineMode.Oboe).volumeMode)
     }
     @Test fun quietLegacyLevelsAndMuteSurviveTheNewScale() {
