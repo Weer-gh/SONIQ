@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -23,6 +24,7 @@ import org.json.JSONObject
 import studio.pureblack.*
 import studio.pureblack.engine.*
 import java.util.Locale
+import kotlin.math.*
 
 private fun modeName(mode: EngineMode) = when (mode) {
     EngineMode.LegacyMedia3 -> localized("Standard · Media3","Стандартный · Media3")
@@ -32,6 +34,9 @@ private fun modeName(mode: EngineMode) = when (mode) {
 }
 internal fun engineReason(key: String): String = when (key) {
     "Active" -> localized("Active","Активен")
+    "NotRequested" -> localized("Not requested","Не запрошен")
+    "HardwareVolumeUnverified" -> localized("DAC volume not safely verified","Безопасная аппаратная громкость ЦАП не подтверждена")
+    "SafetyGainRequired" -> localized("Safe volume required; reduce DAC level","Требуется безопасный уровень громкости ЦАП")
     "NoSource" -> localized("No track loaded","Нет источника")
     "SampleRateMismatch" -> localized("Sample rates differ","Частоты не совпадают")
     "FormatConverted" -> localized("Sample format converted","Преобразован формат")
@@ -167,10 +172,11 @@ private fun usbPausedMessage() = localized("USB output stopped. Reconnect the DA
                         Icons.Rounded.Usb, click = m::requestEngineUsb)
                 }
                 if (opts.mode != EngineMode.LegacyMedia3 && NativeBindings.available) {
-                    key(opts.profileName, opts.usbProfile, opts.mode, opts.volumeMode) { VolumePanel(m, opts, report) }
+                    BitPerfectPanel(m,opts,report)
+                    key(opts.profileName, opts.usbProfile, opts.mode, opts.volumeMode, opts.bitPerfectRequested) { VolumePanel(m, opts, report) }
                     EnginePanel(localized("Sample rate conversion","Преобразование частоты")) {
                         val labels = listOf(localized("Balanced","Баланс"), localized("High","Высокое"))
-                        OptionMenu(localized("Quality","Качество"), labels[if (opts.quality=="High") 1 else 0], labels) { i ->
+                        OptionMenu(localized("Quality","Качество"), labels[if (opts.quality=="High") 1 else 0], labels, enabled=!opts.bitPerfectRequested) { i ->
                             m.studio.engine.change { it.copy(quality=if (i==1) "High" else "Balanced") }
                         }
                         Label(localized("Used only when the file and output sample rates differ.",
@@ -182,9 +188,60 @@ private fun usbPausedMessage() = localized("USB output stopped. Reconnect the DA
             2 -> if (opts.mode == EngineMode.LegacyMedia3 || !NativeBindings.available)
                 EnginePanel("DSP") { Label(localized("Select a native engine on the Output tab to enable processing.",
                     "Выбери нативный движок на вкладке «Вывод», чтобы включить обработку."),lines = 4) }
-            else DspPanel(m,opts.dsp)
+            else if(opts.bitPerfectRequested) EnginePanel("DSP") {
+                Label(localized("Bit-perfect is requested. DSP and presets are bypassed. Turn it off on the Output tab to restore and edit them.",
+                    "Запрошен Bit-perfect. DSP и пресеты отключены. Выключи режим на вкладке «Вывод», чтобы вернуть и настроить их."),lines=5)
+            } else DspPanel(m,opts,report)
         }
         Spacer(Modifier.height(20.dp))
+    }
+}
+
+private fun dacVolumeCapability(value: String) = when(value) {
+    "Master" -> localized("Master channel", "Общий канал")
+    "Channels" -> localized("Individual channels", "Отдельные каналы")
+    "Unavailable" -> localized("Unavailable", "Недоступна")
+    else -> localized("Not reported", "Не определена")
+}
+
+@Composable private fun BitPerfectPanel(m: StudioModel, opts: EngineOptions, report: EngineReport) {
+    val j = report.snapshot
+    val capability = j.field("usb_volume_capability")
+    val canEnable = opts.usbProfile && j.field("active_sink")=="UsbUac" && j.field("state")=="Playing" &&
+        capability in listOf("Master","Channels")
+    var confirm by remember(opts.profileName, opts.mode, opts.bitPerfectRequested) { mutableStateOf(false) }
+    EnginePanel("Bit-perfect") {
+        ToggleRow(localized("Request unchanged PCM", "Запросить исходный PCM"),opts.bitPerfectRequested,
+            enabled=opts.bitPerfectRequested || canEnable) { enabled ->
+            if(enabled) confirm=true else m.studio.engine.setBitPerfectRequested(false)
+        }
+        val status = when {
+            !opts.bitPerfectRequested -> localized("Off", "Выключен")
+            j?.optBoolean("bit_perfect_requested") != true -> localized("Requested · checking output", "Запрошен · проверка вывода")
+            else -> nativeBitPerfectLabel(j)
+        }
+        Info(localized("Actual status", "Фактическое состояние"),status)
+        if (j.field("active_sink")=="UsbUac" || opts.bitPerfectRequested) {
+            Info(localized("DAC volume control", "Громкость ЦАП"),dacVolumeCapability(capability))
+            Info(localized("Hardware gain verified", "Аппаратный уровень подтверждён"),
+                if(j?.optBoolean("usb_hardware_verified")==true) localized("Yes", "Да") else localized("No", "Нет"))
+            if (opts.bitPerfectRequested) j?.takeUnless { it.isNull("usb_hardware_note") }?.optString("usb_hardware_note")
+                ?.takeIf{it.isNotBlank()}?.let { Label(engineReason(it),lines=4,size=12) }
+        }
+        if (opts.bitPerfectRequested) Label(localized("Only active when PCM is unchanged and hardware gain is verified; software volume otherwise blocks bit-perfect. Normal DSP returns when switched off. Reconnect requires a fresh request.",
+            "Режим активен лишь при неизменном PCM и подтверждённой аппаратной громкости; программная громкость блокирует Bit-perfect. После выключения DSP вернётся. При новом подключении нужен новый запрос."),lines=7,size=12)
+        else if (!canEnable) Label(if(capability=="Unavailable") localized("The DAC does not expose suitable hardware volume. Keep software volume for safe listening.","У ЦАП нет подходящей аппаратной громкости. Используй программную для безопасного прослушивания.")
+            else localized("Start a track on USB Direct to check hardware volume capability.","Запусти трек через USB Direct, чтобы проверить аппаратную громкость."),lines=4,size=12)
+        else Label(localized("Requires matching PCM format and confirmed hardware attenuation; effects will be bypassed.",
+            "Нужны совпадающие параметры PCM и подтверждённая аппаратная громкость; эффекты будут отключены."),lines=4,size=12)
+        if(confirm) AlertDialog(onDismissRequest={confirm=false},containerColor=Panel,
+            title={Text(localized("Request Bit-perfect?", "Запросить Bit-perfect?"))},
+            text={Text(localized("SONIQ will temporarily bypass DSP, try a quiet hardware level and activate only if the DAC confirms safe attenuation. Remove your earphones for the initial test. Your DSP settings will be restored when switched off.",
+                "SONIQ временно отключит DSP, проверит тихую аппаратную громкость и активирует режим только при подтверждённом уровне ЦАП. Сними наушники для первого теста. Настройки DSP вернутся после выключения."))},
+            confirmButton={TextButton(enabled=canEnable,onClick={
+                confirm=false
+                if(!m.studio.engine.setBitPerfectRequested(true)) m.notice.value=localized("USB output changed; Bit-perfect was not requested.","Вывод USB изменился; Bit-perfect не запрошен.")
+            }){Text(localized("Request", "Запросить"))}},dismissButton={TextButton(onClick={confirm=false}){Text(localized("Cancel","Отмена"))}})
     }
 }
 
@@ -204,7 +261,7 @@ private fun gainLabel(gain: Float): String = when {
     val choices = LevelMode.entries.filterNot { direct && it == LevelMode.SystemPassthrough }
     EnginePanel(localized("Volume","Громкость")) {
         opts.profileName?.let { Info(localized("Device profile","Профиль устройства"), it) }
-        OptionMenu(localized("Control","Управление"), names.getValue(opts.volumeMode),choices.map { names.getValue(it) }) { index ->
+        OptionMenu(localized("Control","Управление"), names.getValue(opts.volumeMode),choices.map { names.getValue(it) },enabled=!opts.bitPerfectRequested) { index ->
             m.studio.engine.change { it.selectVolumeMode(choices[index]) }
         }
         if (opts.volumeMode == LevelMode.SystemPassthrough) {
@@ -215,10 +272,11 @@ private fun gainLabel(gain: Float): String = when {
             val level = drag ?: VolumeScale.position(opts.volume)
             val requested = drag?.let { VolumeScale.gain(it) } ?: opts.volume
             val label = localized("Volume level", "Уровень громкости")
-            Info(label, gainLabel(requested))
+            val maxPosition = if(opts.bitPerfectRequested) VolumeScale.position(VolumeScale.MAX_RECONNECT_GAIN) else 100f
+            Info(label, "${level.roundToInt()}% · ${gainLabel(requested)}")
             Slider(value = level.coerceIn(0f,100f), valueRange = 0f..100f,
                 modifier = Modifier.semantics { contentDescription = label },
-                onValueChange = { drag = it }, onValueChangeFinished = {
+                onValueChange = { drag = it.coerceAtMost(maxPosition) }, onValueChangeFinished = {
                     drag?.let { v ->
                         val g = VolumeScale.gain(v)
                         // A stray tap must not jump straight from sensitive-IEM levels to near full output.
@@ -227,11 +285,24 @@ private fun gainLabel(gain: Float): String = when {
                     }
                     drag = null
                 })
+            Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),horizontalArrangement=Arrangement.SpaceBetween) {
+                listOf(0,25,50,75,100).forEach { percent ->
+                    Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)) {
+                        Box(Modifier.width(1.dp).height(5.dp).background(Muted))
+                        Text("$percent%",color=Soft,fontSize=10.sp)
+                    }
+                }
+            }
+            Label(localized("0% = mute. Scale is perceptual, dB is the requested gain.", "0% = без звука. Шкала логарифмическая, дБ — заданное усиление."),lines=3,size=11)
+            if(opts.bitPerfectRequested) Label(localized("Safe testing cap: ${maxPosition.roundToInt()}%", "Безопасный предел для проверки: ${maxPosition.roundToInt()}%"),lines=2,size=12)
+            if(opts.volumeMode==LevelMode.UsbHardware && report.snapshot?.optBoolean("usb_hardware_verified")==true)
+                Info(localized("Measured DAC gain", "Уровень ЦАП по обратному чтению"),dBField(report.snapshot,"usb_hw_volume_db"))
             if (report.snapshot?.optBoolean("volume_fallback") == true)
                 Label(engineReason("using software gain"),lines=3)
             pending?.let { target -> AlertDialog(onDismissRequest={pending=null},containerColor=Panel,
                 title={Text(localized("Raise DAC level?", "Увеличить громкость?"))},
-                text={Text(localized("Large increase: ", "Большой скачок: ") + gainLabel(opts.volume) + " → " + gainLabel(target))},
+                text={Text(localized("Large increase: ", "Большой скачок: ") +
+                    "${VolumeScale.position(opts.volume).roundToInt()}% (${gainLabel(opts.volume)}) → ${VolumeScale.position(target).roundToInt()}% (${gainLabel(target)})")},
                 confirmButton={TextButton(onClick={m.studio.engine.change { it.copy(volume=target) }; pending=null}) {
                     Text(localized("Increase", "Увеличить")) }},
                 dismissButton={TextButton(onClick={pending=null}) { Text(localized("Cancel","Отмена")) }}) }
@@ -272,6 +343,11 @@ private fun gainLabel(gain: Float): String = when {
             Info(localized("Bitrate","Битрейт"),src.field("bitrate_kbps") + " kbps")
             Info(localized("Output PCM","Выходной PCM"), nativeStreamLabel(j))
             Info("Bit-perfect", nativeBitPerfectLabel(j))
+            if(j.field("active_sink")=="UsbUac") {
+                Info(localized("Bit-perfect requested", "Bit-perfect запрошен"), if(j?.optBoolean("bit_perfect_requested")==true) localized("Yes", "Да") else localized("No", "Нет"))
+                Info(localized("DAC volume control", "Громкость ЦАП"),dacVolumeCapability(j.field("usb_volume_capability")))
+                Info(localized("Hardware gain verified", "Аппаратный уровень подтверждён"),if(j?.optBoolean("usb_hardware_verified")==true) localized("Yes", "Да") else localized("No", "Нет"))
+            }
             val rates = j?.optJSONArray("device_supported_rates")
             Info(localized("DAC rates (Hz)","Частоты ЦАП (Гц)"),rates?.let { a -> (0 until a.length()).joinToString(" · ") { a.getString(it) } }?.ifEmpty { "—" } ?: "—")
             val stages = j?.optJSONObject("dsp_active_stages")
@@ -338,22 +414,23 @@ internal fun nativePcmLabel(out: JSONObject?): String? {
     Info(localized("Sample bits / slot bytes","Биты отсчёта / байты слота"), d.field("bits") + " / " + d.field("slot_bytes"))
 }
 
-@Composable private fun OptionMenu(label: String,selected: String,options: List<String>,select: (Int) -> Unit) {
+@Composable private fun OptionMenu(label: String,selected: String,options: List<String>,enabled: Boolean=true,select: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.fillMaxWidth().clickable { open = true }.padding(vertical = 8.dp),verticalAlignment = Alignment.CenterVertically) {
-            Text(label,Modifier.weight(1f),color = Soft,fontSize = 14.sp); Text(selected,color = Paper)
+        Row(Modifier.fillMaxWidth().clickable(enabled && options.isNotEmpty()) { open = true }.padding(vertical = 8.dp),verticalAlignment = Alignment.CenterVertically) {
+            Text(label,Modifier.weight(1f),color = Soft,fontSize = 14.sp)
+            Text(selected,modifier=Modifier.weight(1f,fill=false),color = if(enabled) Paper else Muted,maxLines=2,overflow=TextOverflow.Ellipsis)
             Icon(Icons.Rounded.ArrowDropDown,null)
         }
-        DropdownMenu(open,{open=false},containerColor = Panel) {
+        DropdownMenu(open && enabled,{open=false},containerColor = Panel) {
             options.forEachIndexed { i,s -> DropdownMenuItem(text = { Text(s) },onClick = { open=false;select(i) }) }
         }
     }
 }
-@Composable private fun ToggleRow(name: String,value: Boolean,change: (Boolean) -> Unit) {
+@Composable private fun ToggleRow(name: String,value: Boolean,enabled:Boolean=true,change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
         Text(name,Modifier.weight(1f),color = Soft,fontSize = 14.sp)
-        Switch(checked = value,onCheckedChange = change)
+        Switch(checked = value,onCheckedChange = change,enabled=enabled,modifier=Modifier.semantics{contentDescription=name})
     }
 }
 @Composable private fun TuningSlider(name: String,value: Float,range: ClosedFloatingPointRange<Float>,unit: String,change: (Float) -> Unit) {
@@ -361,8 +438,31 @@ internal fun nativePcmLabel(out: JSONObject?): String? {
     Info(name,String.format(Locale.ROOT,"%.1f %s",drag,unit))
     Slider(value = drag.coerceIn(range),onValueChange = { drag=it },valueRange = range,onValueChangeFinished = { change(drag) })
 }
-@Composable private fun DspPanel(m: StudioModel,d: DspOptions) {
+@Composable private fun DspPanel(m: StudioModel,opts: EngineOptions,report: EngineReport) {
+    val d=opts.dsp
     fun edit(block: (DspOptions) -> DspOptions) = m.studio.engine.change { it.copy(dsp = block(it.dsp)) }
+    NamedPresets(m,opts)
+    var editing by rememberSaveable { mutableIntStateOf(-1) }
+    EnginePanel(localized("Parametric EQ","Параметрический EQ")) {
+        ToggleRow(localized("Enabled","Включён"),d.eq) { v -> edit { it.copy(eq=v) } }
+        ToggleRow(localized("Auto preamp","Автопредусиление"),d.automatic) { v -> edit { it.copy(automatic=v) } }
+        EqGraph(d,report.snapshot?.optJSONObject("source_format")?.optInt("sample_rate")?.takeIf{it>0}) { editing=it }
+        d.bands.forEachIndexed { i,b ->
+            Row(Modifier.fillMaxWidth().clickable { editing=i }.padding(vertical = 6.dp),verticalAlignment = Alignment.CenterVertically) {
+                Text(String.format(Locale.ROOT,"%02d",i+1),color=Muted,modifier = Modifier.padding(end=12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("${b.hz.toInt()} Hz · ${filterName(b.kind)}",color = if (b.enabled) Paper else Soft)
+                    Label(if(b.kind in listOf("LowPass","HighPass")) String.format(Locale.ROOT,"Q %.2f",b.q) else String.format(Locale.ROOT,"%+.1f dB   ·   Q %.2f",b.gain,b.q))
+                }
+                Icon(Icons.Rounded.Edit,localized("Edit band","Изменить полосу"),tint = Soft)
+            }
+        }
+        if(d.bands.size < 10) TextButton(onClick = { edit { it.copy(bands = it.bands+EqBand(hz=1000f)) }; editing=d.bands.size }) { Text(localized("Add band","Добавить полосу")) }
+        ToggleRow(localized("Soft limiter","Мягкий лимитер"),d.limiter) { v -> edit { it.copy(limiter=v) } }
+    }
+    if (editing in d.bands.indices) BandDialog(editing,d.bands[editing], d.bands.size>5,
+        { editing=-1 },{ band -> val n=editing;edit { o->o.copy(bands=o.bands.toMutableList().apply { set(n,band) }) };editing=-1 },
+        { val n=editing;edit { o->o.copy(bands=o.bands.filterIndexed { i,_->i!=n }) };editing=-1 })
     EnginePanel("ReplayGain") {
         val modes = listOf("Off","Track","Album");val labels = listOf(localized("Off","Выкл."),localized("Track","Трек"),localized("Album","Альбом"))
         OptionMenu(localized("Mode","Режим"),labels[modes.indexOf(d.replay).coerceAtLeast(0)],labels) { i -> edit { it.copy(replay = modes[i]) } }
@@ -370,45 +470,85 @@ internal fun nativePcmLabel(out: JSONObject?): String? {
         TuningSlider(localized("When tags missing","Если тегов нет"),d.fallback,-60f..60f,"dB") { v -> edit { it.copy(fallback=v) } }
         ToggleRow(localized("Prevent clipping","Защита от клиппинга"),d.prevent) { v -> edit { it.copy(prevent=v) } }
     }
-    var editing by rememberSaveable { mutableIntStateOf(-1) }
-    EnginePanel(localized("Parametric EQ","Параметрический EQ")) {
-        ToggleRow(localized("Enabled","Включён"),d.eq) { v -> edit { it.copy(eq=v) } }
-        ToggleRow(localized("Auto preamp","Автопредусиление"),d.automatic) { v -> edit { it.copy(automatic=v) } }
-        d.bands.forEachIndexed { i,b ->
-            Row(Modifier.fillMaxWidth().clickable { editing=i }.padding(vertical = 6.dp),verticalAlignment = Alignment.CenterVertically) {
-                Text(String.format(Locale.ROOT,"%02d",i+1),color=Muted,modifier = Modifier.padding(end=12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("${b.hz.toInt()} Hz · ${b.kind}",color = if (b.enabled) Paper else Soft)
-                    Label(String.format(Locale.ROOT,"%+.1f dB   ·   Q %.2f",b.gain,b.q))
-                }
-                Icon(Icons.Rounded.Edit,localized("Edit band","Изменить полосу"),tint = Soft)
-            }
-        }
-        if(d.bands.size < 10) TextButton(onClick = { edit { it.copy(bands = it.bands+EqBand(hz=1000f)) } }) { Text(localized("Add band","Добавить полосу")) }
-        ToggleRow(localized("Soft limiter","Мягкий лимитер"),d.limiter) { v -> edit { it.copy(limiter=v) } }
-    }
-    if (editing in d.bands.indices) BandDialog(editing,d.bands[editing], d.bands.size>5,
-        { editing=-1 },{ band -> val n=editing;edit { o->o.copy(bands=o.bands.toMutableList().apply { set(n,band) }) };editing=-1 },
-        { val n=editing;edit { o->o.copy(bands=o.bands.filterIndexed { i,_->i!=n }) };editing=-1 })
     Presets(m,d)
 }
+private fun filterName(kind: String) = when(kind) {
+    "Peak" -> localized("Peak / bell", "Колокольный")
+    "LowShelf" -> localized("Low shelf", "Низкая полка")
+    "HighShelf" -> localized("High shelf", "Высокая полка")
+    "LowPass" -> localized("Low-pass", "ФНЧ")
+    "HighPass" -> localized("High-pass", "ФВЧ")
+    else -> kind
+}
+
 @Composable private fun BandDialog(i: Int,b: EqBand,removable: Boolean,close: ()->Unit,apply:(EqBand)->Unit,remove:()->Unit) {
     var hz by remember(b){mutableStateOf(b.hz.toString())}; var gain by remember(b){mutableStateOf(b.gain.toString())}
     var q by remember(b){mutableStateOf(b.q.toString())};var kind by remember(b){mutableStateOf(b.kind)};var enabled by remember(b){mutableStateOf(b.enabled)}
     val kinds=listOf("Peak","LowShelf","HighShelf","LowPass","HighPass")
     fun num(s:String)=s.replace(',','.').toFloatOrNull() ?: Float.NaN
-    val valid = num(hz) in 20f..20000f && num(gain) in -18f..18f && num(q) in .1f..18f
+    val hasGain=kind !in listOf("LowPass","HighPass")
+    val valid = num(hz) in 20f..20000f && (!hasGain || num(gain) in -18f..18f) && num(q) in .1f..18f
+    fun value(s: String, default: Float, lo: Float, hi: Float) = num(s).takeIf { it.isFinite() }?.coerceIn(lo,hi) ?: default
     AlertDialog(onDismissRequest=close, containerColor=Panel,title={Text(localized("Band","Полоса")+" ${i+1}")},
         text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(4.dp)) {
             ToggleRow(localized("Enabled","Включена"),enabled){enabled=it}
-            OptionMenu(localized("Filter","Фильтр"),kind,kinds){kind=kinds[it]}
-            OutlinedTextField(hz,{hz=it},label={Text("Hz · 20–20000")},singleLine=true)
-            OutlinedTextField(gain,{gain=it},label={Text("dB · −18…+18")},singleLine=true)
-            OutlinedTextField(q,{q=it},label={Text("Q · 0.1–18")},singleLine=true)
+            OptionMenu(localized("Filter","Фильтр"),filterName(kind),kinds.map(::filterName)){kind=kinds[it]}
+            OutlinedTextField(hz,{hz=it},label={Text(localized("Frequency · Hz", "Частота · Гц"))},singleLine=true,
+                isError=num(hz) !in 20f..20000f)
+            Slider(value=log10(value(hz,1000f,20f,20_000f)),onValueChange={hz=10f.pow(it).roundToInt().coerceIn(20,20000).toString()},
+                valueRange=log10(20f)..log10(20_000f),modifier=Modifier.semantics{contentDescription=localized("Frequency", "Частота")})
+            if(hasGain) {
+                OutlinedTextField(gain,{gain=it},label={Text(localized("Gain · −18…+18 dB", "Усиление · −18…+18 дБ"))},singleLine=true,
+                    isError=num(gain) !in -18f..18f)
+                Slider(value=value(gain,0f,-18f,18f),onValueChange={gain=String.format(Locale.ROOT,"%.1f",it)},valueRange=-18f..18f,
+                    modifier=Modifier.semantics{contentDescription=localized("Gain", "Усиление")})
+            }
+            OutlinedTextField(q,{q=it},label={Text("Q · 0.1–18")},singleLine=true,isError=num(q) !in .1f..18f)
+            Slider(value=ln(value(q,.707f,.1f,18f)),onValueChange={q=String.format(Locale.ROOT,"%.2f",exp(it).coerceIn(.1f,18f))},
+                valueRange=ln(.1f)..ln(18f),modifier=Modifier.semantics{contentDescription="Q"})
             if(removable) TextButton(onClick=remove){Text(localized("Remove band","Удалить полосу"))}
-        }},confirmButton={TextButton(enabled=valid,onClick={apply(EqBand(enabled,kind,num(hz),num(gain),num(q)))}){Text(localized("Apply","Применить"))}},
+        }},confirmButton={TextButton(enabled=valid,onClick={apply(EqBand(enabled,kind,num(hz),if(hasGain)num(gain) else 0f,num(q)))}){Text(localized("Apply","Применить"))}},
         dismissButton={TextButton(onClick=close){Text(localized("Cancel","Отмена"))}})
 }
+@Composable private fun NamedPresets(m:StudioModel,opts: EngineOptions) {
+    val engine=m.studio.engine
+    val presets by engine.presets.collectAsStateWithLifecycle()
+    val selected by engine.selectedPreset.collectAsStateWithLifecycle()
+    var save by rememberSaveable { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var remove by rememberSaveable { mutableStateOf<String?>(null) }
+    val custom=localized("Custom", "Свой")
+    EnginePanel(localized("EQ presets", "Пресеты EQ")) {
+        OptionMenu(localized("Current preset", "Текущий пресет"),selected ?: custom,presets.map { it.name }) { i ->
+            if(!engine.applyPreset(presets[i].name)) m.notice.value=localized("Preset is no longer available", "Пресет больше не доступен")
+        }
+        opts.profileName?.let { Info(localized("Current device", "Текущее устройство"),it) }
+        Label(if(opts.profileName==null) localized("Choose a preset while listening through your output to remember it for that device.","Выбери пресет во время прослушивания через устройство, чтобы запомнить его для этого вывода.")
+            else localized("Presets are remembered for the output device. Name them after headphones (e.g. Cadenza II); analog IEMs connected to the same DAC must be selected manually.","Пресеты запоминаются для устройства вывода. Назови их по наушникам (например, Cadenza II); разные IEM на одном ЦАП выбирай вручную."),lines=5,size=12)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
+            TextButton(onClick={name=selected.orEmpty();save=true}){Text(localized("Save as…", "Сохранить как…"))}
+            TextButton(enabled=selected!=null && presets.any{it.name==selected},onClick={remove=selected}) {Text(localized("Delete", "Удалить"))}
+        }
+        if(save) {
+            val trimmed=name.trim()
+            val replaces=presets.any{it.name.equals(trimmed,true)}
+            AlertDialog(onDismissRequest={save=false},containerColor=Panel,title={Text(localized("Name this preset", "Название пресета"))},
+                text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(name,{name=it.take(64)},label={Text(localized("Name", "Название"))},singleLine=true)
+                    if(replaces) Label(localized("A preset with this name exists. Saving will replace its EQ settings.", "Такой пресет уже есть. Сохранение заменит его настройки EQ."),lines=4,size=12)
+                }},confirmButton={TextButton(enabled=trimmed.isNotBlank(),onClick={
+                    if(engine.savePreset(trimmed)) save=false else m.notice.value=localized("Could not save preset. Check the name or preset limit.","Не удалось сохранить пресет. Проверь название или лимит пресетов.")
+                }) {Text(if(replaces)localized("Replace", "Заменить") else localized("Save", "Сохранить"))}},
+                dismissButton={TextButton(onClick={save=false}){Text(localized("Cancel","Отмена"))}})
+        }
+        remove?.let { title -> AlertDialog(onDismissRequest={remove=null},containerColor=Panel,
+            title={Text(localized("Delete preset?", "Удалить пресет?"))},text={Text(title)},confirmButton={TextButton(onClick={
+                if(!engine.deletePreset(title)) m.notice.value=localized("Could not delete preset", "Не удалось удалить пресет")
+                remove=null
+            }){Text(localized("Delete", "Удалить"))}},dismissButton={TextButton(onClick={remove=null}){Text(localized("Cancel","Отмена"))}}) }
+    }
+}
+
 @Composable private fun Presets(m:StudioModel,d:DspOptions) {
     val ctx=LocalContext.current; val scope=rememberCoroutineScope()
     val import=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->

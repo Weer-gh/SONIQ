@@ -29,7 +29,8 @@ private fun frequencyText(hz: Double): String = if (hz >= 1000) "${(hz/1000).let
 private fun signedDb(db: Int) = if (db > 0) "+$db" else db.toString()
 
 @Composable internal fun EqGraph(d: DspOptions, sourceRate: Int?, onEditBand: (Int) -> Unit) {
-    val rate = sourceRate?.takeIf { it in 8_000..768_000 } ?: 48_000
+    val validSourceRate = sourceRate?.takeIf { it in 8_000..768_000 }
+    val rate = validSourceRate ?: 48_000
     val hi = EqResponse.topHz(rate)
     val curve = remember(d.bands,rate) { EqResponse.curve(d.bands,rate) }
     val upper = remember(curve) { maxOf(12, ceil(curve.maxOf { it.db } / 6).toInt() * 6) }
@@ -37,7 +38,7 @@ private fun signedDb(db: Int) = if (db > 0) "+$db" else db.toString()
     val compressedLow = curve.minOf { it.db } < lower
     val activeCount = d.bands.count { it.enabled }
     val curveLabel = if (d.eq) localized("Active EQ response", "Активная АЧХ EQ") else localized("EQ bypassed; dashed curve is preview", "EQ выключен; пунктир — предпросмотр")
-    val rateText = studio.pureblack.playback.rateKhz(rate) + " kHz" + if (sourceRate == null) localized(" · preview", " · предпросмотр") else ""
+    val rateText = studio.pureblack.playback.rateKhz(rate) + " kHz" + if (validSourceRate == null) localized(" · preview", " · предпросмотр") else ""
     val summary = localized("Combined digital EQ response", "Суммарная цифровая АЧХ эквалайзера") + ". " + curveLabel + ". " +
         "${frequencyText(20.0)}–${frequencyText(hi)} Hz · ${signedDb(lower)}…${signedDb(upper)} dB. " +
         localized("$activeCount enabled bands. Edit bands below.", "$activeCount активных полос. Редактирование полос ниже.")
