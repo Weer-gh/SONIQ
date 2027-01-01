@@ -53,6 +53,7 @@ class StudioService : MediaSessionService() {
     private val writes = Channel<Pair<List<QueueEntry>, Transport>>(Channel.CONFLATED)
     private var savedTimeline: Timeline? = null
     private var savedRows = emptyList<QueueEntry>()
+    private var pendingUsbGesture = false
     private var initialized = false
     private var writer: Job? = null
     private val listener = object : Player.Listener {
@@ -85,7 +86,7 @@ class StudioService : MediaSessionService() {
         }
         val items = (0 until old.mediaItemCount).map(old::getMediaItemAt)
         val index = old.currentMediaItemIndex; val position = old.currentPosition.coerceAtLeast(0)
-        val repeat = old.repeatMode; val active = old.playWhenReady && old.playbackState != Player.STATE_ENDED
+        val repeat = old.repeatMode; val active = old.playWhenReady && old.playbackState != Player.STATE_ENDED && (old !is NativePlayer || !old.hasDirectDevice())
         val wasPrepared = old.playbackState != Player.STATE_IDLE
         old.removeListener(listener); old.pause(); old.stop()
         if (old is ExoPlayer) route.update(false,null)
@@ -161,6 +162,7 @@ class StudioService : MediaSessionService() {
             app.ready.value = true
             player.addListener(listener)
             scope.launch { app.engine.options.collect(::applyOptions) }
+            if (pendingUsbGesture) { pendingUsbGesture=false; requestUsbFromSettings() }
             var ticks = 0
             while (isActive) {
                 delay(500)
@@ -169,12 +171,26 @@ class StudioService : MediaSessionService() {
             }
         }
     }
+    private fun requestUsbFromSettings() {
+        if (!initialized) { pendingUsbGesture=true; return }
+        val o=app.engine.options.value
+        if (o.mode!=EngineMode.UsbDirect && o.mode!=EngineMode.Auto) return
+        // Model sent the gesture just after writing the mode. Do not lose it if the service
+        // collector has not switched backends yet.
+        if (player !is NativePlayer && NativeBindings.available) applyOptions(o)
+        (player as? NativePlayer)?.let { it.configure(o); it.requestUsb() }
+    }
+
     private fun updateOutput() {
         if (player is NativePlayer) {
             val report = app.engine.report.value
             val j = report.snapshot
             val status = j?.optJSONObject("bit_perfect_status")
-            app.output.value = OutputState(route = j?.takeUnless { it.isNull("active_sink") }?.getString("active_sink") ?: "SONIQ",
+            val fmt=j?.optJSONObject("output_format")
+            val stream=fmt?.takeIf { it.optInt("sample_rate")>0 && it.optInt("channels")>0 }?.let {
+                "PCM · ${it.optString("sample_format")} · ${rateKhz(it.optInt("sample_rate"))} kHz · ${it.optInt("channels")} ch"
+            }
+            app.output.value = OutputState(stream=stream,currentDevice=stream!=null,route = j?.takeUnless { it.isNull("active_sink") }?.getString("active_sink") ?: "SONIQ",
                 status = if (status?.optString("status") == "Active") "Bit-perfect" else "Bit-perfect: " + (status?.optString("reason") ?: "—"),
                 detail = report.issue ?: j?.optJSONObject("last_error")?.optString("message").orEmpty())
             return
@@ -228,14 +244,15 @@ class StudioService : MediaSessionService() {
                 Player.COMMAND_PLAY_PAUSE, Player.COMMAND_PREPARE, Player.COMMAND_SEEK_TO_NEXT,
                 Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                 Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_METADATA,
-                Player.COMMAND_GET_TIMELINE, Player.COMMAND_STOP).build()
+                Player.COMMAND_GET_TIMELINE, Player.COMMAND_STOP, Player.COMMAND_GET_DEVICE_VOLUME,
+                Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS).build()
             val extra = SessionCommands.Builder().apply { if (own) { add(SessionCommand(SHUFFLE, Bundle.EMPTY)); add(SessionCommand(REQUEST_USB, Bundle.EMPTY)) } }.build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session).setAvailablePlayerCommands(commands)
                 .setAvailableSessionCommands(extra).build()
         }
         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
-            if (controller.uid == android.os.Process.myUid() && command.customAction == REQUEST_USB && player is NativePlayer) {
-                (player as NativePlayer).requestUsb()
+            if (controller.uid == android.os.Process.myUid() && command.customAction == REQUEST_USB) {
+                requestUsbFromSettings()
                 return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
             if (command.customAction != SHUFFLE || controller.uid != android.os.Process.myUid())

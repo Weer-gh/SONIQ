@@ -18,7 +18,7 @@ import android.os.Build
  */
 class UsbHostController(
     context: Context,
-    private val onAttach: (fd: Int, deviceId: Int, name: String) -> Boolean,
+    private val onAttach: (fd: Int, deviceId: Int, name: String, key: String) -> Boolean,
     private val onDetach: (deviceId: Int) -> Unit,
     private val onIssue: (reason: String) -> Unit
 ) : AutoCloseable {
@@ -79,6 +79,9 @@ class UsbHostController(
         devices().firstOrNull { permitted(it) }?.let(::attach)
     }
 
+    fun devicePresent() = devices().isNotEmpty()
+    val attached get() = current != null
+
     fun request() {
         if (!listening) start()
         if (current != null || pending != null) return
@@ -100,7 +103,12 @@ class UsbHostController(
         if (opened == null) return onIssue("UsbOpenFailed")
         var accepted = false
         try {
-            accepted = onAttach(opened.fileDescriptor, dev.deviceId, dev.productName ?: "USB Audio")
+            val name=runCatching { dev.productName }.getOrNull()?.takeIf(String::isNotBlank) ?: "USB Audio"
+            // deviceId and the bus address change on replug. Hash the stable identity locally;
+            // two identical DACs without readable serials necessarily share one capped profile.
+            val serial=runCatching { dev.serialNumber }.getOrNull().orEmpty()
+            val identity="${dev.vendorId}:${dev.productId}:${dev.version}:$name:$serial"
+            accepted = onAttach(opened.fileDescriptor, dev.deviceId, name, outputKey("usb",identity))
             if (accepted) { connection = opened; current = dev.deviceId }
             else onIssue("UsbDescriptorUnsupported")
         } catch (_: RuntimeException) {
@@ -119,3 +127,7 @@ class UsbHostController(
         clearPending(); disconnect()
     }
 }
+
+internal fun outputKey(kind:String, identity:String):String =
+    kind+":"+java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(java.util.Locale.ROOT,it) }

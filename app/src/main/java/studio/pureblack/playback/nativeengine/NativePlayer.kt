@@ -2,6 +2,7 @@ package studio.pureblack.playback.nativeengine
 
 import android.content.*
 import android.content.res.AssetFileDescriptor
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
@@ -13,6 +14,7 @@ import org.json.JSONObject
 import studio.pureblack.engine.*
 import studio.pureblack.playback.sourceUri
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 /** Media3 owns the queue/session and notification; only the selected backend produces PCM. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -43,6 +45,12 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private var lastOptions: EngineOptions? = null
     private var usb: UsbHostController? = null
     private val audio = ctx.getSystemService(AudioManager::class.java)
+    private var activeUsb = false
+    private var lastLocalDevice = -1
+    private var beforeMute = 0f
+    private var waitForGrantUntil = 0L
+    private val usbInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
+        .setMinVolume(0).setMaxVolume(VolumeScale.STEPS).build()
     private var resumeOnGain = false
     private var hasFocus = false
     private var focusRegistered = false
@@ -72,6 +80,10 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SET_REPEAT_MODE
     ).build()
 
+    private val usbCommands = commands.buildUpon().addAll(
+        Player.COMMAND_GET_DEVICE_VOLUME, Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS
+    ).build()
+
     init {
         ContextCompat.registerReceiver(ctx, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
         main.post(object : Runnable {
@@ -85,29 +97,106 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
 
     private fun command(type: String, data: JSONObject = JSONObject()): String? =
         NativeBindings.nCommand(handle,data.put("type",type).toString())
+    private fun sendLevel(o: EngineOptions): Boolean {
+        val err = command("SetVolume",JSONObject().put("mode",o.volumeMode.name).put("value_linear",o.volume.toDouble()))
+        if (err != null) issue = err
+        return err==null
+    }
+
     fun configure(options: EngineOptions) {
+        // Profile activation publishes a new options value while this method is on the stack.
+        // Do not process a stale emission or create two USB host receivers.
+        if (released || options!=prefs.options.value) return
         val old = lastOptions
-        if (old?.volumeMode != options.volumeMode || old.volume != options.volume) {
-            command("SetVolume",JSONObject().put("mode",options.volumeMode.name).put("value_linear",options.volume.toDouble()))?.let { issue = it }
+        lastOptions = options
+        val changing = old?.mode != options.mode
+        if (changing && old!=null && prepared && !loading) {
+            val wasPlaying = wants
+            setPlaying(false); abandonFocus()
+            if (wasPlaying && options.mode==EngineMode.UsbDirect)
+                waitForGrantUntil=SystemClock.elapsedRealtime()+30_000L
         }
-        if (old?.mode != options.mode) {
+        if (changing && options.mode==EngineMode.Oboe) {
+            // Close/pause USB before local passthrough (unity) is even considered.
+            usb?.close(); usb=null; activeUsb=false
+            lastLocalDevice=-1
+        }
+        if (old?.volumeMode != options.volumeMode || old.volume != options.volume || changing) {
+            if (!sendLevel(options)) { setPlaying(false); return }
+        }
+        if (changing) {
             command("SetOutputMode", JSONObject().put("mode",options.mode.name))?.let { issue = it }
-            if (options.mode == EngineMode.Oboe) { usb?.close(); usb = null }
-            else if (usb == null) {
-                usb = UsbHostController(ctx, { fd,id,name ->
-                    val failure = NativeBindings.nAttachUsb(handle,fd,id,name)
-                    issue = failure
-                    failure == null
+            if (options.mode in setOf(EngineMode.Auto,EngineMode.UsbDirect) && usb==null) {
+                val host = UsbHostController(ctx, { fd,id,name,key ->
+                    val level=prefs.useProfile(key,name,true)
+                    // FIFO of native commands: apply a non-unity policy BEFORE fd attach can reopen the route.
+                    val accepted=sendLevel(level) && NativeBindings.nAttachUsb(handle,fd,id,name).let { issue=it; it==null }
+                    beforeMute=0f
+                    if (accepted && waitForGrantUntil>SystemClock.elapsedRealtime()) {
+                        waitForGrantUntil=0L
+                        main.post { if (!released && usb?.attached==true && prefs.options.value.mode==EngineMode.UsbDirect) {
+                            if (!prepared) prepare()
+                            play()
+                        } }
+                    }
+                    accepted
                 }, { id ->
+                    activeUsb=false; waitForGrantUntil=0L; beforeMute=0f
+                    if (!released) { setPlaying(false); abandonFocus() }
                     command("DetachUsbDevice",JSONObject().put("device_id",id))?.let { issue = it }
-                }, { issue = it }).also { it.start() }
+                    lastLocalDevice=-1
+                    prefs.forgetRoute()
+                }, { issue=it; waitForGrantUntil=0L })
+                usb=host; host.start()
             }
         }
         if (old?.dsp != options.dsp) command("SetDspConfig",JSONObject().put("config",options.dsp.json()))?.let { issue = it }
         if (old?.quality != options.quality) command("SetResamplerQuality",JSONObject().put("quality",options.quality))?.let { issue = it }
-        lastOptions = options
     }
-    fun requestUsb() { usb?.request() }
+
+    fun requestUsb() {
+        usb?.request()
+        // The authorized DAC may already be attached when switching between Automatic and Direct.
+        if (waitForGrantUntil>SystemClock.elapsedRealtime() && usb?.attached==true && prefs.options.value.mode==EngineMode.UsbDirect) {
+            waitForGrantUntil=0L
+            if (!prepared) prepare()
+            play()
+        }
+    }
+    fun hasDirectDevice() = activeUsb || usb?.attached==true
+
+    // Only switch personal local profiles from the output device actually opened by Oboe.
+    // Connected Bluetooth devices are not necessarily the active media route.
+    private fun localProfile(id:Int) {
+        if (id<=0 || id==lastLocalDevice || usb?.attached==true) return
+        val dev=audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id==id } ?: return
+        val name=dev.productName.toString().ifBlank { "Android" }
+        val key=outputKey("android","${dev.type}:$name:${dev.address}")
+        lastLocalDevice=id
+        beforeMute=0f
+        prefs.useProfile(key,name,false)
+    }
+
+    private fun adjustUsb(delta:Int) {
+        if (!activeUsb || usb?.attached!=true) return
+        val was=prefs.options.value.volume
+        val step=(VolumeScale.position(was).roundToInt()+delta).coerceIn(0,VolumeScale.STEPS)
+        beforeMute=0f
+        prefs.change { it.copy(volume=VolumeScale.gain(step)) }
+        invalidateState()
+    }
+    override fun handleIncreaseDeviceVolume(flags:Int)=done { adjustUsb(1) }
+    override fun handleDecreaseDeviceVolume(flags:Int)=done { adjustUsb(-1) }
+    override fun handleSetDeviceMuted(muted:Boolean,flags:Int)=done {
+        if (activeUsb && usb?.attached==true) {
+            val v=prefs.options.value.volume
+            if (muted && v>0f) { beforeMute=v; prefs.change { it.copy(volume=0f) } }
+            else if (!muted && v==0f) {
+                prefs.change { it.copy(volume=VolumeScale.reconnect(beforeMute)) }; beforeMute=0f
+            }
+            invalidateState()
+        }
+    }
     private fun fail(message: String) {
         playback = Player.STATE_IDLE; wants = false; prepared = false; loading = false
         error = PlaybackException(message,null,PlaybackException.ERROR_CODE_UNSPECIFIED); issue = message
@@ -129,7 +218,10 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
                 .setDurationUs(if (t > 0) t * 1000 else C.TIME_UNSET).build()
         }).build()
     }
-    override fun getState(): State = timeline.buildUpon().setAvailableCommands(commands)
+    override fun getState(): State = timeline.buildUpon().setAvailableCommands(if(activeUsb) usbCommands else commands)
+        .setDeviceInfo(if(activeUsb) usbInfo else DeviceInfo.UNKNOWN)
+        .setDeviceVolume(if(activeUsb) VolumeScale.position(prefs.options.value.volume).roundToInt() else 0)
+        .setIsDeviceMuted(activeUsb && prefs.options.value.volume==0f)
         .setPlayWhenReady(wants, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
         .setPlaybackState(playback).setRepeatMode(repeat)
         .setCurrentMediaItemIndex(index).setContentPositionMs(pos).setPlayerError(error).build()
@@ -180,6 +272,10 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private fun poll() {
         val j = JSONObject(NativeBindings.nSnapshot(handle))
         check(j.optInt("contract_version") == 1) { "Unsupported engine contract" }
+        val sink=j.optString("active_sink")
+        val remote = sink=="UsbUac" && usb?.attached==true
+        if (activeUsb!=remote) { activeUsb=remote; invalidateState() }
+        if (!remote && sink.startsWith("Oboe")) localProfile(j.optInt("android_device_id",-1))
         prefs.report.value = EngineReport(true,j,issue)
         if (!prepared || loading || j.optLong("load_sequence") != acceptedLoads) return
         val seq = j.optLong("track_sequence")
@@ -189,6 +285,9 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             if (i >= 0) { index = i; queued = null; queuedUri = null; duration = 0; rebuildTimeline(); stageNext() }
         }
         val state = j.optString("state")
+        if (state=="Paused" && wants && j.optBoolean("usb_paused")) {
+            wants=false; abandonFocus(); setAwake(false)
+        }
         if (state == "Error") { fail(j.optJSONObject("last_error")?.optString("message") ?: "Engine error"); return }
         if (j.optBoolean("ended")) {
             val n = nextIndex()
@@ -230,8 +329,14 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     }
     override fun handleSetRepeatMode(repeatMode: Int) = done { repeat = repeatMode; stageNext() }
     override fun handleSetPlayWhenReady(playWhenReady: Boolean) = done {
-        if (!playWhenReady) { resumeOnGain = false; setPlaying(false); abandonFocus() }
-        else {
+        if (!playWhenReady) { waitForGrantUntil=0L; resumeOnGain = false; setPlaying(false); abandonFocus() }
+        else if (prefs.options.value.mode==EngineMode.UsbDirect && usb?.attached!=true) {
+            // Preserve a recent explicit play intent for the permission dialog only.
+            waitForGrantUntil=SystemClock.elapsedRealtime()+30_000L
+            issue=if (usb?.devicePresent()==true) "UsbPermissionMissing" else "UsbDeviceMissing"
+            if (issue=="UsbDeviceMissing") waitForGrantUntil=0L
+            setPlaying(false); abandonFocus()
+        } else {
             hasFocus = hasFocus || audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (hasFocus) focusRegistered = true
             if (!hasFocus) { issue = "AudioFocusDenied"; setPlaying(false) }
@@ -249,7 +354,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         }
     }
     private fun stopInternal() {
-        generation++; clearNext(); command("Stop"); prepared = false; loading = false
+        waitForGrantUntil=0L; generation++; clearNext(); command("Stop"); prepared = false; loading = false
         playback = Player.STATE_IDLE; wants = false; error = null; abandonFocus(); setAwake(false)
     }
     override fun handleStop() = done { stopInternal() }

@@ -8,11 +8,28 @@ import studio.pureblack.playback.nativeengine.nextQueueIndex
 class EngineQueueTest {
     @Test fun directlyConnectingADacNeverInheritsUnityGainFromAndroid() {
         val first=EngineOptions().selectMode(EngineMode.UsbDirect)
-        assertEquals(LevelMode.UsbHardware,first.volumeMode)
-        assertEquals(.1f,first.volume,0f)
-        assertEquals(.03f,EngineOptions(volume=.03f).selectMode(EngineMode.Auto).volume,0f)
+        assertEquals(LevelMode.Software,first.volumeMode)
+        assertEquals(VolumeScale.NEW_USB_GAIN,first.volume,0f)
+        assertEquals(.001f,EngineOptions(volume=.001f).selectMode(EngineMode.Auto).volume,0f)
         assertEquals(first.volumeMode,first.selectMode(EngineMode.Auto).volumeMode)
         assertEquals(LevelMode.SystemPassthrough,EngineOptions().selectMode(EngineMode.Oboe).volumeMode)
+    }
+    @Test fun quietLegacyLevelsAndMuteSurviveTheNewScale() {
+        for (v in listOf(.014f,.016f,.001f,.25f,1f)) {
+            assertEquals(v,VolumeScale.gain(VolumeScale.position(v)),.000001f)
+        }
+        assertEquals(0f, VolumeScale.gain(0f),0f)
+        assertEquals(0f, VolumeScale.gain(Float.NaN),0f)
+        assertEquals(0f, VolumeScale.position(Float.NaN),0f)
+        assertTrue((1..100).all { VolumeScale.gain(it.toFloat())>VolumeScale.gain(it-1f) })
+        assertEquals(.016f,VolumeScale.reconnect(1f),0f)
+        assertEquals(.014f,VolumeScale.reconnect(.014f),0f)
+        assertEquals(0f,VolumeScale.reconnect(0f),0f)
+        assertTrue(VolumeScale.position(.016f) in 54f..57f)
+    }
+    @Test fun directProfileNeverSwitchesToUnityPassthrough() {
+        val usb=EngineOptions(mode=EngineMode.Auto,volumeMode=LevelMode.Software,volume=.014f,usbProfile=true)
+        assertEquals(usb,usb.selectVolumeMode(LevelMode.SystemPassthrough))
     }
     @Test fun noWrapAtEndUnlessRepeated() {
         assertEquals(1,nextQueueIndex(0,2,false,false))

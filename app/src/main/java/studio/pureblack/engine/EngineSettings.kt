@@ -36,29 +36,80 @@ data class DspOptions(val replay: String = "Off", val preamp: Float = 0f, val fa
     }
 }
 data class EngineOptions(val mode: EngineMode = EngineMode.LegacyMedia3, val dsp: DspOptions = DspOptions(),
-    val volumeMode: LevelMode = LevelMode.SystemPassthrough, val volume: Float = 1f, val quality: String = "Balanced")
-/** Direct USB can bypass Android's media-volume slider. Enter at a low DAC gain (software fallback). */
-internal fun EngineOptions.selectMode(next: EngineMode): EngineOptions {
-    val direct = next == EngineMode.Auto || next == EngineMode.UsbDirect
-    val wasDirect = mode == EngineMode.Auto || mode == EngineMode.UsbDirect
-    return if (direct && !wasDirect) copy(mode=next, volumeMode=if(volumeMode==LevelMode.SystemPassthrough) LevelMode.UsbHardware else volumeMode,
-        volume=minOf(volume,.1f)) else copy(mode=next)
+    val volumeMode: LevelMode = LevelMode.SystemPassthrough, val volume: Float = 1f, val quality: String = "Balanced",
+    val profileName: String? = null, val usbProfile: Boolean = false)
+internal fun EngineOptions.selectMode(next: EngineMode): EngineOptions =
+    if (next != mode && (next == EngineMode.UsbDirect || next == EngineMode.Auto) && !usbProfile)
+        copy(mode=next, volumeMode=LevelMode.Software, volume=minOf(volume,VolumeScale.NEW_USB_GAIN))
+    else copy(mode=next)
+internal fun EngineOptions.selectVolumeMode(next: LevelMode): EngineOptions {
+    val safe = if ((usbProfile || mode == EngineMode.UsbDirect) && next == LevelMode.SystemPassthrough) LevelMode.Software else next
+    return copy(volumeMode=safe, volume=if (volumeMode==LevelMode.SystemPassthrough && safe!=volumeMode)
+        minOf(volume,VolumeScale.NEW_USB_GAIN) else volume)
 }
 data class EngineReport(val native: Boolean = false, val snapshot: JSONObject? = null, val issue: String? = null)
 class EngineSettings(context: Context) {
     private val disk = context.getSharedPreferences("audio-engine-v1", Context.MODE_PRIVATE)
+    private fun savedMode(key: String, fallback: LevelMode) = runCatching {
+        LevelMode.valueOf(disk.getString(key,null) ?: fallback.name)
+    }.getOrDefault(fallback)
+    private val oldMode = runCatching { EngineMode.valueOf(disk.getString("mode",null) ?: "LegacyMedia3") }.getOrDefault(EngineMode.LegacyMedia3)
+    // Keep an alpha2 owner's quiet linear setting for the first DAC (without reinterpreting it as slider position).
+    init {
+        if (!disk.contains("volume-schema")) {
+            val edit = disk.edit().putInt("volume-schema",2)
+            if (disk.contains("volume") && oldMode in setOf(EngineMode.Auto,EngineMode.UsbDirect) &&
+                savedMode("volume-mode",LevelMode.SystemPassthrough) != LevelMode.SystemPassthrough)
+                edit.putFloat("legacy-direct",VolumeScale.reconnect(disk.getFloat("volume",0f)))
+                    .putString("legacy-direct-mode",disk.getString("volume-mode",null))
+            edit.apply()
+        }
+    }
+    private var profileKey: String? = null
     private val mutable = MutableStateFlow(runCatching {
-        EngineOptions(EngineMode.valueOf(disk.getString("mode",null) ?: "LegacyMedia3"),
-            DspOptions.read(JSONObject(disk.getString("dsp",null) ?: "{}")),
-            LevelMode.valueOf(disk.getString("volume-mode",null) ?: "SystemPassthrough"),
-            disk.getFloat("volume",1f).coerceIn(0f,1f), disk.getString("quality","Balanced").let { if (it == "High") "High" else "Balanced" })
+        val usb = oldMode == EngineMode.UsbDirect || oldMode == EngineMode.Auto
+        EngineOptions(oldMode,DspOptions.read(JSONObject(disk.getString("dsp",null) ?: "{}")),
+            if (usb) LevelMode.Software else savedMode("volume-mode",LevelMode.SystemPassthrough),
+            if (usb) VolumeScale.NEW_USB_GAIN else disk.getFloat("volume",1f).coerceIn(0f,1f),
+            if (disk.getString("quality","Balanced")=="High") "High" else "Balanced")
     }.getOrDefault(EngineOptions()))
     val options = mutable.asStateFlow()
     val report = MutableStateFlow(EngineReport())
+
+    /** Main thread. Change unit/mode for this particular output only. */
     fun change(edit: (EngineOptions) -> EngineOptions) {
-        val next = edit(mutable.value)
-        disk.edit().putString("mode",next.mode.name).putString("dsp",next.dsp.json().toString())
-            .putString("volume-mode",next.volumeMode.name).putFloat("volume",next.volume).putString("quality",next.quality).apply()
-        mutable.value = next
+        val old = mutable.value
+        val next = edit(old)
+        val store = disk.edit().putString("mode",next.mode.name).putString("dsp",next.dsp.json().toString())
+            .putString("quality",next.quality)
+        if (next.mode==old.mode && (next.volume!=old.volume || next.volumeMode!=old.volumeMode)) {
+            val key=profileKey
+            if (key!=null) store.putFloat("v:$key",next.volume).putString("m:$key", next.volumeMode.name)
+            else if (!next.usbProfile && next.mode !in setOf(EngineMode.Auto,EngineMode.UsbDirect))
+                store.putFloat("volume",next.volume).putString("volume-mode",next.volumeMode.name)
+        }
+        store.apply(); mutable.value = next
+    }
+
+    /** Called before a USB fd is attached. Never restore unity or passthrough to a newly attached DAC. */
+    internal fun useProfile(key:String,name:String?,usb:Boolean): EngineOptions {
+        if (key==profileKey) return mutable.value
+        val legacy = usb && disk.contains("legacy-direct") && !disk.contains("v:$key")
+        val defaultMode = if (usb) LevelMode.Software else LevelMode.SystemPassthrough
+        val mode = savedMode("m:$key",if (legacy) savedMode("legacy-direct-mode",defaultMode) else defaultMode).let {
+            if (usb && it==LevelMode.SystemPassthrough) LevelMode.Software else it
+        }
+        val gain = disk.getFloat("v:$key",if (legacy) disk.getFloat("legacy-direct",VolumeScale.NEW_USB_GAIN)
+            else if (usb || mode!=LevelMode.SystemPassthrough) VolumeScale.NEW_USB_GAIN else 1f)
+        val safe = if (usb) VolumeScale.reconnect(gain) else gain.coerceIn(0f,1f)
+        profileKey=key
+        if (legacy) disk.edit().putFloat("v:$key",safe).putString("m:$key",mode.name)
+            .remove("legacy-direct").remove("legacy-direct-mode").apply()
+        return mutable.value.copy(profileName=name,usbProfile=usb,volume=safe,volumeMode=mode).also { mutable.value=it }
+    }
+    internal fun forgetRoute() {
+        profileKey=null
+        // Hold the previous attenuation through idle/detach. No automatic gain raise on the new sink.
+        mutable.value=mutable.value.copy(profileName=null,usbProfile=false)
     }
 }

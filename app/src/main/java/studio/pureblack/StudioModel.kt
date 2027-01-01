@@ -14,6 +14,8 @@ import androidx.media3.common.*
 import androidx.media3.session.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import studio.pureblack.engine.EngineMode
+import studio.pureblack.engine.selectMode
 import studio.pureblack.library.*
 import studio.pureblack.playback.*
 
@@ -63,7 +65,14 @@ class StudioModel(val studio: StudioApp) : AndroidViewModel(studio) {
             while (isActive) { position.value = control?.currentPosition?.coerceAtLeast(0) ?: 0L; delay(300) }
         }
     }
-    fun requestEngineUsb() { control?.sendCustomCommand(SessionCommand(REQUEST_USB, Bundle.EMPTY), Bundle.EMPTY) }
+    fun selectEngineMode(mode: EngineMode) {
+        studio.engine.change { it.selectMode(mode) }
+        if (mode == EngineMode.UsbDirect) requestEngineUsb()
+    }
+    fun requestEngineUsb() {
+        future.addListener({ runCatching { future.get() }.getOrNull()?.sendCustomCommand(
+            SessionCommand(REQUEST_USB, Bundle.EMPTY), Bundle.EMPTY) }, ContextCompat.getMainExecutor(studio))
+    }
     private fun update(refreshQueue: Boolean = true) {
         val p = control ?: return
         val error = p.playerError?.let { when (it.errorCode) {
