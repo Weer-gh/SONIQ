@@ -1,6 +1,8 @@
 name: SONIQ Android engine
 on:
   workflow_dispatch:
+  push:
+    tags: ['v1.16-alpha*']
   pull_request:
     paths:
       - 'engine/**'
@@ -47,7 +49,7 @@ jobs:
       - name: Build ARM64 and x86_64 libraries
         run: bash engine/build-android.sh
       - name: Run Android JVM tests and package debug APK
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Confirm both native libraries are packaged
         shell: bash
         run: |
@@ -69,9 +71,86 @@ jobs:
           name: soniq-engine-debug
           path: |
             app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             build/soniq-corresponding-source.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  # Never expose signing credentials to PR jobs, project build scripts, the emulator,
+  # or any downloaded executable. Sign only reviewed version tags in this repository.
+  sign-preview:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v1.16-alpha') && github.repository == 'Weer-gh/SONIQ'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: soniq-engine-debug
+          path: raw
+      - name: Prepare Android signing tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
+      - name: Sign and pin-check both APKs with the Preview identity
+        shell: bash
+        env:
+          P12_B64: ${{ secrets.SONIQ_PREVIEW_P12_B64 }}
+          PREVIEW_PASSWORD: ${{ secrets.SONIQ_PREVIEW_PASSWORD }}
+          EXPECTED_SHA: ${{ vars.SONIQ_PREVIEW_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${P12_B64:?Missing Preview keystore}" "${PREVIEW_PASSWORD:?Missing Preview password}" "${EXPECTED_SHA:?Missing Preview certificate pin}"
+          [[ "$EXPECTED_SHA" =~ ^[[:xdigit:]]{64}$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v1\.16-alpha[0-9]+$ ]]
+          store="$RUNNER_TEMP/preview.p12"
+          trap 'rm -f -- "$store"' EXIT
+          printf '%s' "$P12_B64" | base64 --decode > "$store"
+          unset P12_B64
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          input=raw/app/build/outputs/apk/debug/app-debug.apk
+          test_input=raw/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          name="SONIQ-${GITHUB_REF_NAME#v}-preview.apk"
+          # Check package, version and tag before signing any bytes.
+          manifest=$("$tools/aapt" dump badging "$input")
+          grep -F "package: name='studio.pureblack.enginepreview'" <<< "$manifest" >/dev/null
+          grep -F "versionName='${GITHUB_REF_NAME#v}'" <<< "$manifest" >/dev/null
+          test_manifest=$("$tools/aapt" dump badging "$test_input")
+          grep -F "package: name='studio.pureblack.enginepreview.test'" <<< "$test_manifest" >/dev/null
+          mkdir -p dist/smoke
+          sign() {
+            "$tools/apksigner" sign --ks "$store" --ks-type PKCS12 \
+              --ks-key-alias soniq-preview --ks-pass env:PREVIEW_PASSWORD \
+              --key-pass env:PREVIEW_PASSWORD --v4-signing-enabled false --out "$2" "$1"
+            output=$("$tools/apksigner" verify --verbose --print-certs "$2")
+            digest=$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print tolower($2)}' <<< "$output")
+            [[ "$digest" == "${EXPECTED_SHA,,}" ]]
+            "$tools/zipalign" -c -P 16 4 "$2"
+          }
+          sign "$input" "dist/$name"
+          sign "$test_input" dist/smoke/app-debug-androidTest.apk
+          cp raw/build/soniq-corresponding-source.tar.gz dist/
+          (cd dist && sha256sum "$name" soniq-corresponding-source.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soniq-engine-preview
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    needs: [verify, sign-preview]
+    if: >-
+      always() && !cancelled() && needs.verify.result == 'success' &&
+      (needs.sign-preview.result == 'success' || needs.sign-preview.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SIGNED_PREVIEW: ${{ needs.sign-preview.result == 'success' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sign-preview.result == 'success' && 'soniq-engine-preview' || 'soniq-engine-debug' }}
+          path: dist
       - name: Run actual Android JNI smoke test without a USB DAC
         timeout-minutes: 18
         shell: bash
@@ -119,4 +198,23 @@ jobs:
             sleep 2
           done
           "$adb_bin" -s "$ANDROID_SERIAL" shell input keyevent 82
-          ./gradlew --no-daemon :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=studio.pureblack.EngineBridgeTest
+          if [[ "$SIGNED_PREVIEW" == true ]]; then
+            apk="dist/SONIQ-${GITHUB_REF_NAME#v}-preview.apk"
+            test_apk=dist/smoke/app-debug-androidTest.apk
+          else
+            apk=dist/app/build/outputs/apk/debug/app-debug.apk
+            test_apk=dist/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          fi
+          "$adb_bin" install -r -t "$apk"
+          "$adb_bin" install -r -t "$test_apk"
+          classes=studio.pureblack.EngineBridgeTest,studio.pureblack.EngineDetailsUiTest
+          "$adb_bin" shell am instrument -w -r -e class "$classes" \
+            studio.pureblack.enginepreview.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$RUNNER_TEMP/smoke.txt"
+          for class in studio.pureblack.EngineBridgeTest studio.pureblack.EngineDetailsUiTest; do
+            grep -Fx "INSTRUMENTATION_STATUS: class=$class" "$RUNNER_TEMP/smoke.txt" >/dev/null
+          done
+          if grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$RUNNER_TEMP/smoke.txt"; then
+            echo 'Instrumentation reported a failed, ignored, or skipped test' >&2; exit 1
+          fi
+          grep -Eq '^OK \([1-9][0-9]* tests?\)' "$RUNNER_TEMP/smoke.txt"
+          grep -q '^INSTRUMENTATION_CODE: -1$' "$RUNNER_TEMP/smoke.txt"
