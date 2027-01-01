@@ -87,9 +87,14 @@ class UsbHostController(
 
     fun request() {
         if (!listening) start()
+        val available=devices()
+        // An explicit retry is also a reconciliation point: with some OEMs a
+        // detach/permission broadcast may be delayed or lost while backgrounded.
+        if (current!=null && available.none { it.deviceId==current && permitted(it) }) disconnect()
+        if (pending!=null && available.none { it.deviceId==pending }) clearPending()
         if (current != null || pending != null) return
         val m = manager ?: return onIssue("UsbDeviceMissing")
-        val dev = devices().firstOrNull() ?: return onIssue("UsbDeviceMissing")
+        val dev = available.firstOrNull { permitted(it) } ?: available.firstOrNull() ?: return onIssue("UsbDeviceMissing")
         if (permitted(dev)) return attach(dev)
         val token = PendingIntent.getBroadcast(app, dev.deviceId, Intent(permission).setPackage(app.packageName),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT)
