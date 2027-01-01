@@ -48,8 +48,8 @@ android {
 }
 androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
     variant.outputs.forEach { output ->
-        output.versionCode.set(36)
-        output.versionName.set("1.16-alpha3")
+        output.versionCode.set(37)
+        output.versionName.set("1.16-alpha4")
     }
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
