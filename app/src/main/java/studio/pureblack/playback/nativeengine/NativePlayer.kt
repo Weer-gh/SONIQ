@@ -143,8 +143,11 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
                     accepted
                 }, { id ->
                     activeUsb=false; waitForGrantUntil=0L; beforeMute=0f
-                    if (!released) { setPlaying(false); abandonFocus() }
+                    // Detach is acknowledged by the worker: snapshot the USB pipe/fault before Pause parks it.
+                    wants=false
+                    if (!released) { abandonFocus(); setAwake(false) }
                     command("DetachUsbDevice",JSONObject().put("device_id",id))?.let { issue = it }
+                    if (!released) { command("Pause")?.let { issue=it }; invalidateState() }
                     lastLocalDevice=-1
                     prefs.forgetRoute()
                 }, { issue=it; waitForGrantUntil=0L })
@@ -206,9 +209,14 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     @Suppress("WakelockTimeout")
     private fun setAwake(active: Boolean) { if (active && !wake.isHeld) wake.acquire() else if (!active && wake.isHeld) wake.release() }
     private fun abandonFocus() { if (focusRegistered) audio.abandonAudioFocusRequest(focus); hasFocus = false; focusRegistered = false; resumeOnGain = false }
-    private fun setPlaying(play: Boolean) {
+    private fun setPlaying(play: Boolean, explicit: Boolean = false) {
         wants = play
-        if (prepared && !loading) command(if (play) "Play" else "Pause")?.let(::fail)
+        // Only a new user gesture may unlock a faulted USB route. A resolver still opening
+        // the SAF fd has already submitted Stop; allow explicit Play to unlock before Load.
+        if ((prepared && !loading) || (play && explicit)) {
+            val op=if (!play) "Pause" else if (explicit) "Play" else "ResumeAfterFocus"
+            command(op)?.let(::fail)
+        }
         if (!play) setAwake(false)
         invalidateState()
     }
@@ -342,7 +350,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             hasFocus = hasFocus || audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (hasFocus) focusRegistered = true
             if (!hasFocus) { issue = "AudioFocusDenied"; setPlaying(false) }
-            else { setPlaying(true); if (playback == Player.STATE_ENDED && items.isNotEmpty()) { pos = 0; prepared = true; load() } }
+            else { setPlaying(true, explicit=true); if (playback == Player.STATE_ENDED && items.isNotEmpty()) { pos = 0; prepared = true; load() } }
         }
     }
     override fun handlePrepare() = done { if (!prepared && items.isNotEmpty()) { prepared = true; load() } }
