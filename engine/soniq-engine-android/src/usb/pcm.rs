@@ -36,6 +36,10 @@ impl PacketClock {
         self.increment = q;
         true
     }
+    pub fn feedback_hz(&self) -> u32 {
+        let hz = (u128::from(self.increment) * 1_000_000) / u128::from(self.period.max(1));
+        ((hz + (1 << 31)) >> 32) as u32
+    }
     pub fn frames(&mut self) -> usize {
         let next = self.phase + self.increment;
         self.phase = next & 0xffff_ffff;

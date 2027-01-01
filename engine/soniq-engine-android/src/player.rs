@@ -55,6 +55,12 @@ pub(crate) struct View {
     pub track_sequence: u64,
     pub ended: bool,
     pub warning: Option<String>,
+    pub usb_diagnostics: Option<crate::usb_stats::UsbDiagnostics>,
+    pub last_usb_fault: Option<String>,
+    pub usb_paused: bool,
+    pub android_device_id: Option<i32>,
+    pub volume_fallback: bool,
+    pub applied_volume_linear: Option<f32>,
 }
 struct Track {
     source: Source,
@@ -176,7 +182,7 @@ impl Pipeline {
             cfg,
             track.tags,
         )?;
-        let applied_volume = apply_volume(&mut dsp, &mut route, vol, gain)?;
+        let applied_volume = apply_volume(&mut route, vol, gain);
         // A newly opened stream starts at the selected gain (including true mute).
         // The output's attack envelope owns startup, not a simultaneous ramp from unity.
         dsp.reset();
@@ -211,7 +217,7 @@ impl Pipeline {
         })
     }
     fn written(&self) -> u64 {
-        self.route.clock.rendered.load(Ordering::Acquire)
+        self.route.completed_media_frames()
     }
     fn position(&self) -> u64 {
         let ms = self.offset.saturating_add(
@@ -354,26 +360,25 @@ impl Pipeline {
         Ok(true)
     }
 }
-fn apply_volume(
-    dsp: &mut Processor,
-    route: &mut Route,
-    mode: VolumeMode,
-    gain: f32,
-) -> Result<f32, E> {
+fn apply_volume(route: &mut Route, mode: VolumeMode, gain: f32) -> f32 {
+    route.volume_warning = None;
     let applied = match mode {
         VolumeMode::SystemPassthrough => 1.,
         VolumeMode::Software => gain,
         VolumeMode::UsbHardware => {
             if let Err(e) = route.hardware_volume(gain) {
-                route.warning = Some(format!("{e}; using software gain"));
+                route.volume_warning = Some(format!("{e}; using software gain"));
                 gain
             } else {
                 1.
             }
         }
     };
-    dsp.set_volume(applied)?;
-    Ok(applied)
+    route
+        .clock
+        .volume_bits
+        .store(applied.to_bits(), Ordering::Release);
+    applied
 }
 
 struct Player {
@@ -387,7 +392,7 @@ struct Player {
     pipe: Option<Pipeline>,
     next: Option<Track>,
     wanted: bool,
-    direct_unplugged: bool,
+    usb_paused: bool,
     loads: u64,
     parked: Option<(Visible, u64)>,
     last_reopen: Option<Instant>,
@@ -405,7 +410,7 @@ impl Default for Player {
             pipe: None,
             next: None,
             wanted: false,
-            direct_unplugged: false,
+            usb_paused: false,
             loads: 0,
             parked: None,
             last_reopen: None,
@@ -430,11 +435,7 @@ impl Player {
         let p = Pipeline::new(
             track,
             pos,
-            if self.mode == OutputMode::UsbDirect && self.direct_unplugged {
-                OutputMode::Oboe
-            } else {
-                self.mode
-            },
+            self.mode,
             self.usb.as_ref(),
             &self.cfg,
             self.quality,
@@ -494,7 +495,9 @@ impl Player {
         } else {
             p.track.dec.seek_ms(at)?;
         }
-        let played = p.written();
+        // Old queued USB packets may still be in flight. Anchor the new media
+        // epoch after them, not at the last completed packet's position.
+        let played = p.route.clock.rendered.load(Ordering::Acquire);
         p.route.writer.clear();
         p.route.clock.eof.store(false, Ordering::Release);
         p.scratch.clear();
@@ -563,7 +566,7 @@ impl Player {
                 self.last_reopen = None;
                 let t = Track::new(src, ms)?;
                 self.view = View::default();
-                self.rebuild(t, ms, go)
+                self.rebuild(t, ms, go && !self.usb_paused)
             }
             Action::Queue(src) => self.queue(Some(src)),
             Action::ClearNext => {
@@ -573,7 +576,6 @@ impl Player {
                 Ok(())
             }
             Action::Attach(fd, id) => {
-                self.direct_unplugged = false;
                 self.usb = Some(UsbAttachment { fd, id });
                 if matches!(self.mode, OutputMode::UsbDirect | OutputMode::Auto) {
                     self.reopen(None)?
@@ -589,16 +591,7 @@ impl Player {
                         .as_ref()
                         .is_some_and(|p| p.route.kind == ActiveSink::UsbUac)
                     {
-                        if self.mode == OutputMode::UsbDirect {
-                            self.direct_unplugged = true;
-                        }
-                        r = self.reopen(None);
-                        if let Some(p) = &mut self.pipe {
-                            p.route.warning = Some("USB disconnected".into());
-                        }
-                        if r.is_err() {
-                            self.pipe = None;
-                        }
+                        r = self.park_usb_fault("USB device detached".into());
                     }
                 }
                 let _ = ack.send(());
@@ -613,6 +606,7 @@ impl Player {
             }
             Action::Control(c) => match c {
                 EngineCommand::Play => {
+                    self.usb_paused = false;
                     self.wanted = true;
                     if self.parked.is_some() {
                         self.reopen(self.view.ended.then_some(0))?;
@@ -633,7 +627,7 @@ impl Player {
                 EngineCommand::Seek { position_ms } => self.reposition(Some(position_ms)),
                 EngineCommand::SetOutputMode { mode } => {
                     if mode != self.mode {
-                        self.direct_unplugged = false;
+                        // A route change alone is not consent to resume sound.
                         self.mode = mode;
                         if mode == OutputMode::LegacyMedia3 {
                             return self.action(Action::Control(EngineCommand::Stop));
@@ -663,16 +657,8 @@ impl Player {
                     if self.gain == value_linear && self.volume_mode == mode {
                         return Ok(());
                     }
-                    if self.pipe.is_some()
-                        && (mode != VolumeMode::UsbHardware
-                            || self.volume_mode != mode
-                            || self.pipe.as_ref().is_some_and(|p| p.applied_volume != 1.))
-                    {
-                        self.reposition(None)?;
-                    }
                     if let Some(p) = &mut self.pipe {
-                        p.applied_volume =
-                            apply_volume(&mut p.dsp, &mut p.route, mode, value_linear)?;
+                        p.applied_volume = apply_volume(&mut p.route, mode, value_linear);
                     }
                     self.volume_mode = mode;
                     self.gain = value_linear;
@@ -686,12 +672,27 @@ impl Player {
             Action::Shutdown => Ok(()),
         }
     }
+    fn park_usb_fault(&mut self, reason: String) -> Result<(), E> {
+        self.view.usb_diagnostics = self.pipe.as_ref().and_then(|p| p.route.usb_diagnostics());
+        self.view.last_usb_fault = Some(
+            self.pipe
+                .as_ref()
+                .and_then(|p| p.route.usb_fault())
+                .unwrap_or(reason),
+        );
+        self.usb_paused = true;
+        self.park(false)
+    }
     fn tick(&mut self) -> Result<bool, E> {
         let Some(p) = &mut self.pipe else {
             return Ok(false);
         };
         p.transition(&mut self.view.track_sequence);
         if p.route.faulted() {
+            if p.route.kind == ActiveSink::UsbUac {
+                self.park_usb_fault("USB transport stopped".into())?;
+                return Ok(true);
+            }
             if self
                 .last_reopen
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
@@ -702,18 +703,7 @@ impl Player {
                 ));
             }
             self.last_reopen = Some(Instant::now());
-            if p.route.kind == ActiveSink::UsbUac {
-                self.usb = None;
-                if self.mode == OutputMode::UsbDirect {
-                    self.direct_unplugged = true;
-                }
-            }
             self.reopen(None)?;
-            if self.direct_unplugged {
-                if let Some(p) = &mut self.pipe {
-                    p.route.warning = Some("USB disconnected; using Android output".into());
-                }
-            }
             return Ok(true);
         }
         if self.view.ended {
@@ -747,6 +737,16 @@ impl Player {
     fn current(&mut self) -> View {
         let v = &mut self.view;
         v.load_sequence = self.loads;
+        v.usb_paused = self.usb_paused;
+        v.android_device_id = self.pipe.as_ref().and_then(|p| p.route.android_device_id());
+        v.applied_volume_linear = self.pipe.as_ref().map(|p| p.applied_volume);
+        v.volume_fallback = self
+            .pipe
+            .as_ref()
+            .is_some_and(|p| p.route.volume_warning.is_some());
+        if !self.usb_paused {
+            v.usb_diagnostics = self.pipe.as_ref().and_then(|p| p.route.usb_diagnostics());
+        }
         let s = &mut v.snapshot;
         if let Some(p) = &self.pipe {
             s.position_ms = p.position();
@@ -769,10 +769,11 @@ impl Player {
                 .saturating_sub(p.base_short)
                 + p.route.xruns().saturating_sub(p.base_xruns);
             s.usb_hw_volume_db = p.route.volume_db();
-            v.warning = p.route.warning.clone().or_else(|| {
-                self.direct_unplugged
-                    .then(|| "USB disconnected; using Android output".to_string())
-            });
+            v.warning = p
+                .route
+                .warning
+                .clone()
+                .or_else(|| p.route.volume_warning.clone());
             s.bit_perfect_status = bit_perfect_status(
                 s.source_format.as_ref(),
                 s.output_format,
@@ -878,5 +879,52 @@ pub(crate) fn worker(rx: Receiver<Action>, shared: Arc<RwLock<View>>) {
     }
     if let Some(p) = p.pipe.take() {
         p.route.fade_down();
+    }
+}
+
+#[cfg(test)]
+mod usb_safety_tests {
+    use super::*;
+    use crate::runtime_tests::Wav;
+    #[test]
+    fn detach_holds_track_and_never_plays_on_a_fallback_route_by_itself() {
+        let wav = Wav::new(24000);
+        for mode in [OutputMode::UsbDirect, OutputMode::Auto] {
+            let mut p = Player {
+                mode: OutputMode::Oboe,
+                ..Player::default()
+            };
+            p.action(Action::Load(Source::Path(wav.0.clone()), 80, true))
+                .unwrap();
+            // The host sink is silent. Give its route the identity that Android
+            // supplied for our active DAC, then use the real detach command.
+            p.mode = mode;
+            p.pipe.as_mut().unwrap().route.kind = ActiveSink::UsbUac;
+            p.usb = Some(UsbAttachment {
+                id: 8,
+                fd: File::open("/dev/null").unwrap().into(),
+            });
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            p.action(Action::Detach(8, tx)).unwrap();
+            rx.try_recv().unwrap();
+            let v = p.current();
+            assert!(v.usb_paused);
+            assert_eq!(v.snapshot.state, EngineState::Paused);
+            assert!(v.snapshot.active_sink.is_none());
+            assert!(v.last_usb_fault.unwrap().contains("detached"));
+            assert!(p.parked.is_some() && !p.wanted);
+            p.action(Action::Load(Source::Path(wav.0.clone()), 80, true))
+                .unwrap();
+            assert_eq!(p.current().snapshot.state, EngineState::Paused);
+            // An explicit switch still needs explicit Play.
+            p.action(Action::Control(EngineCommand::SetOutputMode {
+                mode: OutputMode::Oboe,
+            }))
+            .unwrap();
+            assert!(!p.wanted);
+            p.action(Action::Control(EngineCommand::Play)).unwrap();
+            assert!(!p.current().usb_paused);
+            assert!(p.pipe.is_some() && p.wanted);
+        }
     }
 }

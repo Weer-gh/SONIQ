@@ -16,24 +16,32 @@ pub(crate) struct Clock {
     pub rendered: AtomicU64,
     pub shortages: AtomicU64,
     pub rate: AtomicU32,
+    pub volume_bits: AtomicU32,
 }
 pub(crate) struct Render {
     reader: Consumer,
     pub shared: Arc<Clock>,
     channels: usize,
     gain: f32,
+    level: f32,
+    target_level: f32,
+    ramp_left: u32,
 }
 impl Render {
     pub fn new(reader: Consumer, shared: Arc<Clock>, channels: usize) -> Self {
         shared.quiet.store(true, Release);
+        shared.volume_bits.store(1f32.to_bits(), Release);
         Self {
             reader,
             shared,
             channels,
             gain: 0.,
+            level: 1.,
+            target_level: 1.,
+            ramp_left: 0,
         }
     }
-    pub fn fill(&mut self, out: &mut [f32]) {
+    pub fn fill(&mut self, out: &mut [f32]) -> usize {
         let want = self.shared.wanted.load(Acquire);
         let channels = self.channels;
         let rate = self.shared.rate.load(Relaxed).max(1000);
@@ -52,15 +60,38 @@ impl Render {
         if want && got < n && !self.shared.eof.load(Acquire) {
             self.shared.shortages.fetch_add(1, Relaxed);
         }
-        if (want && self.gain < 1.) || (!want && self.gain > 0.) {
+        // Apply the control at the sink, after the decode-ahead ring. Adjusting
+        // volume must not seek, discard audio or wait for seconds of queued PCM.
+        let target = f32::from_bits(self.shared.volume_bits.load(Acquire));
+        if self.gain == 0. {
+            // First audible sample starts at the selected gain, never ramps from unity.
+            self.level = target;
+            self.ramp_left = 0;
+        } else if self.target_level != target {
+            self.ramp_left = (rate / 200).max(1); // 5ms, independent of packet size
+        }
+        self.target_level = target;
+        if (want && self.gain < 1.)
+            || (!want && self.gain > 0.)
+            || self.level != 1.
+            || self.ramp_left != 0
+        {
             for frame in out[..n].chunks_mut(channels) {
                 self.gain = if want {
                     (self.gain + step).min(1.)
                 } else {
                     (self.gain - step).max(0.)
                 };
+                if self.ramp_left > 0 {
+                    self.level += (target - self.level) / self.ramp_left as f32;
+                    self.ramp_left -= 1;
+                    if self.ramp_left == 0 {
+                        self.level = target;
+                    }
+                }
+                let gain = self.gain * self.level;
                 for s in frame {
-                    *s *= self.gain;
+                    *s *= gain;
                 }
             }
         }
@@ -68,9 +99,11 @@ impl Render {
         self.shared
             .rendered
             .fetch_add((got / channels) as u64, Release);
-        self.shared
-            .fading
-            .store(self.gain > 0. && self.gain < 1., Release);
+        self.shared.fading.store(
+            (self.gain > 0. && self.gain < 1.) || self.ramp_left != 0,
+            Release,
+        );
         self.shared.quiet.store(!want && self.gain <= 0., Release);
+        got / channels
     }
 }

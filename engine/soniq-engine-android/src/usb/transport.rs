@@ -7,6 +7,7 @@ use super::{
     pcm::{self, PacketClock},
     UsbError,
 };
+use crate::usb_stats::{packets_per_urb, UsbDiagnostics, DATA_URBS};
 use libusb1_sys as lu;
 use lu::constants::*;
 use std::{
@@ -14,8 +15,8 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        Arc, OnceLock,
     },
     thread,
 };
@@ -183,7 +184,7 @@ impl UsbDevice {
         rate: u32,
         channels: u16,
         bits: u16,
-        render: Box<dyn FnMut(&mut [f32]) + Send>,
+        render: Box<dyn FnMut(&mut [f32]) -> usize + Send>,
     ) -> Result<UsbStream> {
         let fmt = self.negotiate(rate, channels, bits)?;
         let alt = self.alts[fmt.index].clone();
@@ -257,9 +258,21 @@ impl UsbDevice {
             .map(i32::from)
             .unwrap_or(i32::MIN);
         let stopping = Arc::new(AtomicBool::new(false));
-        let failed = Arc::new(AtomicBool::new(false));
+        let fault = Arc::new(OnceLock::new());
+        let stats = Arc::new(Counters::default());
+        let period = descriptor::interval_us(alt.data.interval, self.high_speed);
+        let info = UsbDiagnostics {
+            alt_setting: alt.alt,
+            endpoint: alt.data.address,
+            bits: alt.bits,
+            slot_bytes: alt.slot,
+            interval_us: period,
+            queue_us: period as u64 * packets_per_urb(period) as u64 * DATA_URBS as u64,
+            ..Default::default()
+        };
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        let (h2, stop2, fail2) = (Arc::clone(&h), Arc::clone(&stopping), Arc::clone(&failed));
+        let (h2, stop2, fault2, counters) =
+            (h.clone(), stopping.clone(), fault.clone(), stats.clone());
         let negotiated = fmt.clone();
         let worker = thread::Builder::new()
             .name("soniq-usb-iso".into())
@@ -272,8 +285,10 @@ impl UsbDevice {
                     render,
                     &stop2,
                     &ack_tx,
+                    &fault2,
+                    &counters,
                 ) {
-                    fail2.store(true, Ordering::Release);
+                    let _ = fault2.set(err.clone());
                     let _ = ack_tx.try_send(Err(err));
                 }
             })
@@ -296,7 +311,9 @@ impl UsbDevice {
             volume,
             db: AtomicI32::new(initial),
             stopping,
-            failed,
+            fault,
+            info,
+            stats,
             worker: Some(worker),
         })
     }
@@ -387,6 +404,20 @@ fn volume_info(h: &Handle, a: &Alt) -> Result<Volume> {
     }
     Ok(v)
 }
+#[derive(Default)]
+struct Counters {
+    packet_errors: AtomicU64,
+    short_packets: AtomicU64,
+    transfer_errors: AtomicU64,
+    feedback_ok: AtomicU64,
+    feedback_rejected: AtomicU64,
+    // Zero = no accepted sample (not a measured 0 Hz).
+    feedback_min_hz: AtomicU32,
+    feedback_max_hz: AtomicU32,
+    scheduled_frames: AtomicU64,
+    completed_media_frames: AtomicU64,
+    max_refill_gap_us: AtomicU64,
+}
 pub struct UsbStream {
     h: Arc<Handle>,
     fmt: UsbFormat,
@@ -394,7 +425,9 @@ pub struct UsbStream {
     volume: Option<Volume>,
     db: AtomicI32,
     stopping: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    fault: Arc<OnceLock<UsbError>>,
+    info: UsbDiagnostics,
+    stats: Arc<Counters>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl UsbStream {
@@ -407,8 +440,31 @@ impl UsbStream {
     pub fn rates(&self) -> &[u32] {
         &self.rates
     }
-    pub fn faulted(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    pub fn fault(&self) -> Option<&UsbError> {
+        self.fault.get()
+    }
+    pub fn completed_media_frames(&self) -> u64 {
+        self.stats.completed_media_frames.load(Ordering::Acquire)
+    }
+    pub fn diagnostics(&self) -> UsbDiagnostics {
+        let c = &self.stats;
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let hz = |a: &AtomicU32| match a.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        };
+        UsbDiagnostics {
+            packet_errors: load(&c.packet_errors),
+            short_packets: load(&c.short_packets),
+            transfer_errors: load(&c.transfer_errors),
+            feedback_ok: load(&c.feedback_ok),
+            feedback_rejected: load(&c.feedback_rejected),
+            feedback_min_hz: hz(&c.feedback_min_hz),
+            feedback_max_hz: hz(&c.feedback_max_hz),
+            scheduled_frames: load(&c.scheduled_frames),
+            max_refill_gap_us: load(&c.max_refill_gap_us),
+            ..self.info.clone()
+        }
     }
     pub fn volume_db(&self) -> Option<f32> {
         let q = self.db.load(Ordering::Relaxed);
@@ -441,6 +497,10 @@ impl UsbStream {
         self.h.exact(0x21, 1, 0x0200, v.ix, &mut q.to_le_bytes())?;
         let actual = v.read(&self.h)?;
         self.db.store(i32::from(actual), Ordering::Relaxed);
+        // Do not silently release software attenuation when the device ignored SET_CUR.
+        if i32::from(actual) > target {
+            return Err(UsbError::InvalidVolume);
+        }
         Ok(f32::from(actual) / 256.)
     }
 }
@@ -470,6 +530,9 @@ struct Slot {
     ready: Box<AtomicBool>,
     pending: bool,
     fb: bool,
+    packets: usize,
+    scheduled: u64,
+    media: u64,
 }
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -483,10 +546,8 @@ extern "system" fn completed(t: *mut lu::libusb_transfer) {
         (&*((*t).user_data as *const AtomicBool)).store(true, Ordering::Release);
     }
 }
-const PACKETS: usize = 4;
 impl Slot {
-    fn new(h: &Handle, ep: descriptor::Ep, fb: bool) -> Result<Self> {
-        let n = if fb { 1 } else { PACKETS };
+    fn new(h: &Handle, ep: descriptor::Ep, fb: bool, n: usize) -> Result<Self> {
         let x = unsafe { lu::libusb_alloc_transfer(n as i32) };
         if x.is_null() {
             return Err(UsbError::Transport(-11));
@@ -513,6 +574,9 @@ impl Slot {
             ready,
             pending: false,
             fb,
+            packets: n,
+            scheduled: 0,
+            media: 0,
         })
     }
     fn packet(&mut self, i: usize) -> &mut lu::libusb_iso_packet_descriptor {
@@ -530,29 +594,33 @@ impl Slot {
         a: &Alt,
         clock: &mut PacketClock,
         scratch: &mut [f32],
-        render: &mut dyn FnMut(&mut [f32]),
+        render: &mut dyn FnMut(&mut [f32]) -> usize,
     ) -> Result<()> {
-        let mut pos = 0;
-        for i in 0..PACKETS {
-            let n = clock
-                .frames()
-                .checked_mul(usize::from(a.channels))
-                .ok_or(UsbError::NoRate)?;
-            let bytes = n * usize::from(a.slot);
-            if bytes > a.data.max_packet || n > scratch.len() || pos + bytes > self.bytes.len() {
+        let frame_bytes = usize::from(a.channels) * usize::from(a.slot);
+        let mut frames = 0;
+        for i in 0..self.packets {
+            let n = clock.frames();
+            let bytes = n.checked_mul(frame_bytes).ok_or(UsbError::NoRate)?;
+            if bytes > a.data.max_packet {
                 return Err(UsbError::NoRate);
             }
-            let samples = &mut scratch[..n];
-            samples.fill(0.);
-            render(samples);
-            if !pcm::pack(samples, &mut self.bytes[pos..pos + bytes], a.bits, a.slot) {
-                return Err(UsbError::Unsupported);
-            }
             self.packet(i).length = bytes as u32;
-            pos += bytes;
+            frames += n;
+        }
+        let bytes = frames * frame_bytes;
+        let samples = scratch
+            .get_mut(..frames * usize::from(a.channels))
+            .ok_or(UsbError::NoRate)?;
+        let out = self.bytes.get_mut(..bytes).ok_or(UsbError::NoRate)?;
+        // Consecutive variable-sized ISO packets are packed tightly. Fetch
+        // all their PCM in one contiguous callback (not ~8000 ring wakeups/s).
+        self.scheduled = frames as u64;
+        self.media = render(samples) as u64;
+        if !pcm::pack(samples, out, a.bits, a.slot) {
+            return Err(UsbError::Unsupported);
         }
         unsafe {
-            (*self.x).length = pos as i32;
+            (*self.x).length = bytes as i32;
         }
         Ok(())
     }
@@ -562,33 +630,41 @@ fn event_loop(
     a: &Alt,
     f: &UsbFormat,
     hs: bool,
-    mut render: Box<dyn FnMut(&mut [f32]) + Send>,
+    mut render: Box<dyn FnMut(&mut [f32]) -> usize + Send>,
     stop: &AtomicBool,
     ack: &std::sync::mpsc::SyncSender<Result<()>>,
+    fault: &OnceLock<UsbError>,
+    stats: &Counters,
 ) -> Result<()> {
     let period = descriptor::interval_us(a.data.interval, hs);
     let mut clock = PacketClock::new(f.rate, period, hs);
-    let mut scratch = vec![0f32; a.data.max_packet / usize::from(a.slot)];
-    let mut slots = Vec::with_capacity(9);
-    // Keep eight data URBs in flight (four packets each); allocate everything up front.
-    for _ in 0..8 {
-        slots.push(Slot::new(h, a.data, false)?);
+    let mut scratch = vec![0f32; packets_per_urb(period) * a.data.max_packet / usize::from(a.slot)];
+    let mut slots = Vec::with_capacity(DATA_URBS + 1);
+    // Allocate the entire queue before playback.
+    for _ in 0..DATA_URBS {
+        slots.push(Slot::new(h, a.data, false, packets_per_urb(period))?);
     }
     if let Some(fb) = a.feedback {
         if !(3..=4).contains(&fb.max_packet) {
             return Err(UsbError::Unsupported);
         }
-        slots.push(Slot::new(h, fb, true)?);
+        slots.push(Slot::new(h, fb, true, 1)?);
     }
     let result = (|| -> Result<()> {
         for s in &mut slots {
             if !s.fb {
                 s.fill(a, &mut clock, &mut scratch, &mut render)?;
             }
-            s.submit()?;
+            s.submit().inspect_err(|_| {
+                stats.transfer_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
+            stats
+                .scheduled_frames
+                .fetch_add(s.scheduled, Ordering::Relaxed);
         }
         let _ = ack.send(Ok(()));
         let mut bad_feedback = 0;
+        let mut last_refill = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
             let t = libc::timeval {
                 tv_sec: 0,
@@ -604,39 +680,87 @@ fn event_loop(
                     continue;
                 }
                 s.pending = false;
-                if unsafe { (*s.x).status } != LIBUSB_TRANSFER_COMPLETED {
-                    return Err(UsbError::Transport(-1));
+                let status = unsafe { (*s.x).status };
+                let ep = unsafe { (*s.x).endpoint };
+                if status != LIBUSB_TRANSFER_COMPLETED {
+                    stats.transfer_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(UsbError::Transfer {
+                        endpoint: ep,
+                        status,
+                    });
                 }
                 if s.fb {
                     let p = s.packet(0);
                     let status = p.status;
                     let n = p.actual_length as usize;
                     if status != LIBUSB_TRANSFER_COMPLETED {
-                        return Err(UsbError::Transport(-1));
+                        stats.packet_errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(UsbError::Packet {
+                            endpoint: ep,
+                            index: 0,
+                            status,
+                        });
                     }
                     if n != 0 && n <= s.bytes.len() && clock.feedback(&s.bytes[..n]) {
+                        let hz = clock.feedback_hz();
+                        if stats.feedback_ok.fetch_add(1, Ordering::Relaxed) == 0 {
+                            stats.feedback_min_hz.store(hz, Ordering::Relaxed);
+                        } else {
+                            stats.feedback_min_hz.fetch_min(hz, Ordering::Relaxed);
+                        }
+                        stats.feedback_max_hz.fetch_max(hz, Ordering::Relaxed);
                         bad_feedback = 0;
                     } else {
+                        stats.feedback_rejected.fetch_add(1, Ordering::Relaxed);
                         bad_feedback += 1;
                         if bad_feedback > 32 {
-                            return Err(UsbError::NoRate);
+                            return Err(UsbError::InvalidFeedback);
                         }
                     }
                 } else {
-                    for i in 0..PACKETS {
+                    let now = std::time::Instant::now();
+                    stats.max_refill_gap_us.fetch_max(
+                        now.duration_since(last_refill).as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
+                    last_refill = now;
+                    for i in 0..s.packets {
                         let p = s.packet(i);
-                        if p.status != LIBUSB_TRANSFER_COMPLETED || p.actual_length != p.length {
-                            return Err(UsbError::Transport(-1));
+                        if p.status != LIBUSB_TRANSFER_COMPLETED {
+                            stats.packet_errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(UsbError::Packet {
+                                endpoint: ep,
+                                index: i,
+                                status: p.status,
+                            });
+                        }
+                        if p.actual_length != p.length {
+                            stats.short_packets.fetch_add(1, Ordering::Relaxed);
+                            return Err(UsbError::ShortPacket {
+                                index: i,
+                                expected: p.length,
+                                actual: p.actual_length,
+                            });
                         }
                     }
+                    stats
+                        .completed_media_frames
+                        .fetch_add(s.media, Ordering::Release);
                     s.fill(a, &mut clock, &mut scratch, &mut render)?;
                 }
-                s.submit()?;
+                s.submit().inspect_err(|_| {
+                    stats.transfer_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+                stats
+                    .scheduled_frames
+                    .fetch_add(s.scheduled, Ordering::Relaxed);
             }
         }
         Ok(())
     })();
     if let Err(ref err) = result {
+        // Publish the reason immediately, even if a kernel cancellation stalls.
+        let _ = fault.set(err.clone());
         let _ = ack.try_send(Err(err.clone()));
     }
     // Exactly one terminal callback for each successful submit is required before free.

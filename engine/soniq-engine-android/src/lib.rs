@@ -9,6 +9,7 @@ mod player;
 mod render;
 #[cfg(any(test, target_os = "android"))]
 mod usb;
+mod usb_stats;
 
 use engine_api::{AudioSource, EngineCommand, EngineError as E, ErrorCode as ErrCode};
 use player::{Action, Source, View};

@@ -38,10 +38,10 @@ impl Drop for Native {
         destroy(self.0)
     }
 }
-struct Wav(PathBuf);
+pub(super) struct Wav(pub(super) PathBuf);
 impl Wav {
     // Generated synthetic sawtooth for frame-count/routing checks only.
-    fn new(n: u32) -> Self {
+    pub(super) fn new(n: u32) -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "soniq-fixture-{}-{}.wav",
@@ -209,4 +209,34 @@ fn forced_usb_missing_returns_explicit_error_and_new_load_can_recover() {
             && v.load_sequence == 2
             && v.snapshot.last_error.is_none()
     });
+}
+
+#[test]
+fn sink_volume_works_on_already_buffered_audio_without_seek_or_spike() {
+    let (mut w, r) = ring_buffer::pcm_ring(1024).unwrap();
+    let clock = Arc::new(render::Clock::default());
+    clock.rate.store(8000, Ordering::Relaxed);
+    let mut cb = render::Render::new(r, clock.clone(), 2);
+    w.write(&[1.; 1024]);
+    clock
+        .volume_bits
+        .store(0.016f32.to_bits(), Ordering::Release);
+    clock.wanted.store(true, Ordering::Release);
+    let mut attack = [0.; 256];
+    assert_eq!(cb.fill(&mut attack), 128);
+    assert!(attack.iter().all(|&x| x >= 0. && x <= 0.016));
+    assert_eq!(attack[255], 0.016);
+    clock.volume_bits.store(0f32.to_bits(), Ordering::Release);
+    let mut down = [1.; 128];
+    cb.fill(&mut down);
+    assert!(down.windows(2).all(|a| a[1] <= a[0]));
+    assert_eq!(&down[80..], &[0.; 48]);
+    clock
+        .volume_bits
+        .store(0.02f32.to_bits(), Ordering::Release);
+    cb.fill(&mut down);
+    assert!(down.windows(2).all(|a| a[1] >= a[0]));
+    assert_eq!(&down[80..], &[0.02; 48]);
+    assert_eq!(clock.rendered.load(Ordering::Acquire), 256);
+    assert_eq!(w.generation(), 0);
 }

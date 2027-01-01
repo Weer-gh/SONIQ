@@ -245,3 +245,44 @@ fn actual_48_only_headset() {
         48000
     );
 }
+
+#[test]
+fn fractional_44100_usb_clock_preserves_pcm_sequence_across_urb_boundaries() {
+    // Known generated integers, exactly representable in both f32 and signed PCM16.
+    let mut clock = PacketClock::new(44_100, 125, true);
+    let mut at = 0usize;
+    let mut decoded = Vec::new();
+    for _ in 0..250 {
+        let mut urb = Vec::new();
+        for _ in 0..crate::usb_stats::packets_per_urb(125) {
+            let n = clock.frames();
+            assert!((5..=6).contains(&n));
+            let x: Vec<_> = (at..at + n)
+                .flat_map(|i| {
+                    let v = ((i % 1024) as f32) / 32768.;
+                    [v, -v]
+                })
+                .collect();
+            let mut bytes = vec![0; 4 * n];
+            assert!(pack(&x, &mut bytes, 16, 2));
+            urb.extend(bytes);
+            at += n;
+        }
+        decoded.extend(urb.chunks_exact(4).map(|p| {
+            let l = i16::from_le_bytes([p[0], p[1]]);
+            assert_eq!(-l, i16::from_le_bytes([p[2], p[3]]));
+            l
+        }));
+    }
+    assert_eq!(at, 44_100);
+    assert!(decoded
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| s == (i % 1024) as i16));
+    let feedback = ((44_110f64 / 8000.) * 65536.).round() as u32;
+    assert!(clock.feedback(&feedback.to_le_bytes()));
+    assert_eq!(clock.feedback_hz(), 44_110);
+    assert!(!clock.feedback(&0u32.to_le_bytes()));
+    assert_eq!(clock.feedback_hz(), 44_110);
+    assert!((44_109..=44_111).contains(&(0..8000).map(|_| clock.frames()).sum::<usize>()));
+}

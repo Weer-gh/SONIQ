@@ -15,6 +15,21 @@ pub enum UsbError {
     Permission,
     Disconnected,
     Transport(i32),
+    Transfer {
+        endpoint: u8,
+        status: i32,
+    },
+    Packet {
+        endpoint: u8,
+        index: usize,
+        status: i32,
+    },
+    ShortPacket {
+        index: usize,
+        expected: u32,
+        actual: u32,
+    },
+    InvalidFeedback,
     InvalidVolume,
 }
 impl std::fmt::Display for UsbError {

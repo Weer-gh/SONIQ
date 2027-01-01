@@ -108,6 +108,13 @@ impl OboeOut {
             )),
         }
     }
+    pub fn device_id(&self) -> Option<i32> {
+        let id = match &self.raw {
+            Raw::Mono(s) => s.get_device_id(),
+            Raw::Stereo(s) => s.get_device_id(),
+        };
+        (id > 0).then_some(id)
+    }
     pub fn xruns(&self) -> u64 {
         match &self.raw {
             Raw::Mono(s) => s.get_xrun_count(),

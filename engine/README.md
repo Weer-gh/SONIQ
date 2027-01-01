@@ -103,3 +103,40 @@ alongside it. In a clean, committed release checkout run
 The bundle includes the Android sources, Cargo.lock, build scripts and the exact
 native source dependencies. The asset `SOURCE-AND-RELINK.txt` describes how to
 substitute a modified vendored libusb and relink it without SONIQ's signing key.
+
+### Android preview alpha3: direct USB transport
+
+The data queue is sized from the selected OUT endpoint interval: eight URBs,
+about four milliseconds each for common full/high-speed intervals. Previously
+a 125 µs high-speed endpoint had just four milliseconds queued *in total*.
+We render one contiguous PCM block per URB, pack its variable-sized ISO
+packets without padding, and count only completed media frames for USB
+position/EOF. Explicit feedback still controls the fractional packet clock;
+we do not guess a JA11 quirk or force conversion. The extra queue headroom
+helps with scheduling stalls, but does not prove a specific DAC is crackle-free.
+
+Volume keys/slider can update software gain on already buffered PCM without
+seeking the decoder. A five-millisecond ramp runs at the actual output rate;
+startup uses the selected attenuation immediately, before the attack envelope.
+Clipping and preamp diagnostics describe processing upstream of this final
+software gain. Hardware volume requires a supported, writable master control
+and confirmation by GET_CUR no louder than the requested setting. Otherwise
+software attenuation is used (including true mute). Reverting to software
+does not deliberately raise the physical DAC to unity.
+
+Additional snapshot fields (optional for older clients):
+* `usb_diagnostics`: actual endpoint, alternate, slot/valid bits, service
+  interval and queued nominal time; submitted frames (including idle silence),
+  transfer errors, ISO packet errors/shorts, accepted/rejected explicit
+  feedback, min/max accepted feedback in Hz, and largest observed time between
+  data refills. These counters reset on opening a new stream. A large refill
+  gap indicates scheduler pressure, not a counted device underrun by itself.
+* `last_usb_fault`, `usb_paused`: An active USB detach or failed ISO transport
+  parks the track at its completed position. Keep the specific reason and a
+  final counter snapshot; do not automatically play out of the phone speaker.
+  Reconnect alone is not consent to resume. A successful reopen can have
+  fresh counters while the old fault is still inspectable.
+* `android_device_id`, `applied_volume_linear`, `volume_fallback`: the
+  actual positive device ID when reported by the Oboe stream, final target
+  software scalar, and whether the requested hardware level required
+  software fallback. The host cannot measure the analog listening level.

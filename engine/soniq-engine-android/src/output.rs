@@ -18,6 +18,7 @@ pub(crate) struct Route {
     pub kind: ActiveSink,
     pub rates: Vec<u32>,
     pub warning: Option<String>,
+    pub volume_warning: Option<String>,
     sink: Sink,
 }
 enum Sink {
@@ -116,6 +117,7 @@ impl Route {
                             rates: stream.rates().to_vec(),
                             kind: ActiveSink::UsbUac,
                             warning: None,
+                            volume_warning: None,
                             sink: Sink::Usb(stream),
                         })
                     })();
@@ -144,6 +146,7 @@ impl Route {
                             kind: o.kind,
                             rates: vec![],
                             warning,
+                            volume_warning: None,
                             sink: Sink::Oboe(o),
                         })
                     }
@@ -167,7 +170,9 @@ impl Route {
                 let mut buf = vec![0.; n];
                 loop {
                     match rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => render.fill(&mut buf),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            render.fill(&mut buf);
+                        }
                         _ => break,
                     }
                 }
@@ -183,6 +188,7 @@ impl Route {
                 kind: ActiveSink::OboeAAudio,
                 rates: vec![],
                 warning: None,
+                volume_warning: None,
                 sink: Sink::Test(tx),
             })
         }
@@ -199,9 +205,37 @@ impl Route {
         self.clock.disconnected.load(Ordering::Acquire)
             || match &self.sink {
                 #[cfg(target_os = "android")]
-                Sink::Usb(u) => u.faulted(),
+                Sink::Usb(u) => u.fault().is_some(),
                 _ => false,
             }
+    }
+    pub fn completed_media_frames(&self) -> u64 {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.completed_media_frames(),
+            _ => self.clock.rendered.load(Ordering::Acquire),
+        }
+    }
+    pub fn usb_fault(&self) -> Option<String> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.fault().map(ToString::to_string),
+            _ => None,
+        }
+    }
+    pub fn usb_diagnostics(&self) -> Option<crate::usb_stats::UsbDiagnostics> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => Some(u.diagnostics()),
+            _ => None,
+        }
+    }
+    pub fn android_device_id(&self) -> Option<i32> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Oboe(o) => o.device_id(),
+            _ => None,
+        }
     }
     pub fn xruns(&self) -> u64 {
         match &self.sink {
@@ -238,8 +272,12 @@ impl Route {
         if !active {
             return;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(45);
-        while !s.quiet.load(Ordering::Acquire)
+        // On USB the fade can already be in a submitted URB but not yet
+        // delivered to the DAC. Allow the last media frames to complete before
+        // releasing the interface; bound the wait for stalled devices.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(85);
+        while (!s.quiet.load(Ordering::Acquire)
+            || self.completed_media_frames() < s.rendered.load(Ordering::Acquire))
             && std::time::Instant::now() < until
             && !self.faulted()
         {
