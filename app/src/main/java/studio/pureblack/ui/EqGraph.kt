@@ -41,7 +41,7 @@ private fun signedDb(db: Int) = if (db > 0) "+$db" else db.toString()
     val rateText = studio.pureblack.playback.rateKhz(rate) + " kHz" + if (validSourceRate == null) localized(" · preview", " · предпросмотр") else ""
     val summary = localized("Combined digital EQ response", "Суммарная цифровая АЧХ эквалайзера") + ". " + curveLabel + ". " +
         "${frequencyText(20.0)}–${frequencyText(hi)} Hz · ${signedDb(lower)}…${signedDb(upper)} dB. " +
-        localized("$activeCount enabled bands. Edit bands below.", "$activeCount активных полос. Редактирование полос ниже.")
+        localized("$activeCount enabled bands. Edit bands below.", "$activeCount включённых полос. Редактирование полос ниже.")
     val editor by rememberUpdatedState(onEditBand)
     Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {

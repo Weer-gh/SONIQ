@@ -1,7 +1,6 @@
 package studio.pureblack
 
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*

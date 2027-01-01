@@ -216,6 +216,8 @@ private fun dacVolumeCapability(value: String) = when(value) {
             if(enabled) confirm=true else m.studio.engine.setBitPerfectRequested(false)
         }
         val status = when {
+            !opts.bitPerfectRequested && j?.optBoolean("bit_perfect_requested")==true ->
+                localized("Turning off · ", "Выключение · ") + nativeBitPerfectLabel(j)
             !opts.bitPerfectRequested -> localized("Off", "Выключен")
             j?.optBoolean("bit_perfect_requested") != true -> localized("Requested · checking output", "Запрошен · проверка вывода")
             else -> nativeBitPerfectLabel(j)
@@ -230,14 +232,17 @@ private fun dacVolumeCapability(value: String) = when(value) {
         }
         if (opts.bitPerfectRequested) Label(localized("Only active when PCM is unchanged and hardware gain is verified; software volume otherwise blocks bit-perfect. Normal DSP returns when switched off. Reconnect requires a fresh request.",
             "Режим активен лишь при неизменном PCM и подтверждённой аппаратной громкости; программная громкость блокирует Bit-perfect. После выключения DSP вернётся. При новом подключении нужен новый запрос."),lines=7,size=12)
-        else if (!canEnable) Label(if(capability=="Unavailable") localized("The DAC does not expose suitable hardware volume. Keep software volume for safe listening.","У ЦАП нет подходящей аппаратной громкости. Используй программную для безопасного прослушивания.")
-            else localized("Start a track on USB Direct to check hardware volume capability.","Запусти трек через USB Direct, чтобы проверить аппаратную громкость."),lines=4,size=12)
+        else if (!canEnable) Label(when {
+            capability=="Unavailable" -> localized("The DAC does not expose suitable hardware volume. Keep software volume for safe listening.","У ЦАП нет подходящей аппаратной громкости. Используй программную для безопасного прослушивания.")
+            j.field("active_sink")=="UsbUac" && j.field("state")=="Playing" -> localized("Hardware volume capability was not reported. Keep software volume; if your DAC supports hardware gain, select DAC hardware to test it.","Возможности аппаратной громкости не определены. Оставь программную или, если ЦАП поддерживает регулировку, выбери аппаратную для проверки.")
+            else -> localized("Start a track on USB Direct to check hardware volume capability.","Запусти трек через USB Direct, чтобы проверить аппаратную громкость.")
+        },lines=5,size=12)
         else Label(localized("Requires matching PCM format and confirmed hardware attenuation; effects will be bypassed.",
             "Нужны совпадающие параметры PCM и подтверждённая аппаратная громкость; эффекты будут отключены."),lines=4,size=12)
         if(confirm) AlertDialog(onDismissRequest={confirm=false},containerColor=Panel,
             title={Text(localized("Request Bit-perfect?", "Запросить Bit-perfect?"))},
-            text={Text(localized("SONIQ will temporarily bypass DSP, try a quiet hardware level and activate only if the DAC confirms safe attenuation. Remove your earphones for the initial test. Your DSP settings will be restored when switched off.",
-                "SONIQ временно отключит DSP, проверит тихую аппаратную громкость и активирует режим только при подтверждённом уровне ЦАП. Сними наушники для первого теста. Настройки DSP вернутся после выключения."))},
+            text={Text(localized("SONIQ will temporarily bypass DSP and cap the requested level at ${gainLabel(VolumeScale.MAX_RECONNECT_GAIN)}. Bit-perfect activates only with verified hardware attenuation and unchanged PCM. Remove your earphones for the initial test. DSP is restored when switched off.",
+                "SONIQ временно отключит DSP и ограничит уровень до ${gainLabel(VolumeScale.MAX_RECONNECT_GAIN)}. Bit-perfect активируется лишь при подтверждённой аппаратной громкости и неизменном PCM. Сними наушники для первого теста. DSP вернётся после выключения."))},
             confirmButton={TextButton(enabled=canEnable,onClick={
                 confirm=false
                 if(!m.studio.engine.setBitPerfectRequested(true)) m.notice.value=localized("USB output changed; Bit-perfect was not requested.","Вывод USB изменился; Bit-perfect не запрошен.")
@@ -518,11 +523,12 @@ private fun filterName(kind: String) = when(kind) {
     var name by rememberSaveable { mutableStateOf("") }
     var remove by rememberSaveable { mutableStateOf<String?>(null) }
     val custom=localized("Custom", "Свой")
-    EnginePanel(localized("EQ presets", "Пресеты EQ")) {
+    EnginePanel(localized("DSP / EQ presets", "Пресеты DSP / EQ")) {
         OptionMenu(localized("Current preset", "Текущий пресет"),selected ?: custom,presets.map { it.name }) { i ->
             if(!engine.applyPreset(presets[i].name)) m.notice.value=localized("Preset is no longer available", "Пресет больше не доступен")
         }
         opts.profileName?.let { Info(localized("Current device", "Текущее устройство"),it) }
+        Label(localized("Includes EQ, preamp, ReplayGain and limiter settings.","Сохраняются EQ, предусиление, ReplayGain и лимитер."),lines=2,size=11)
         Label(if(opts.profileName==null) localized("Choose a preset while listening through your output to remember it for that device.","Выбери пресет во время прослушивания через устройство, чтобы запомнить его для этого вывода.")
             else localized("Presets are remembered for the output device. Name them after headphones (e.g. Cadenza II); analog IEMs connected to the same DAC must be selected manually.","Пресеты запоминаются для устройства вывода. Назови их по наушникам (например, Cadenza II); разные IEM на одном ЦАП выбирай вручную."),lines=5,size=12)
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
@@ -535,7 +541,7 @@ private fun filterName(kind: String) = when(kind) {
             AlertDialog(onDismissRequest={save=false},containerColor=Panel,title={Text(localized("Name this preset", "Название пресета"))},
                 text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name,{name=it.take(64)},label={Text(localized("Name", "Название"))},singleLine=true)
-                    if(replaces) Label(localized("A preset with this name exists. Saving will replace its EQ settings.", "Такой пресет уже есть. Сохранение заменит его настройки EQ."),lines=4,size=12)
+                    if(replaces) Label(localized("A preset with this name exists. Saving will replace its DSP settings.", "Такой пресет уже есть. Сохранение заменит его настройки DSP."),lines=4,size=12)
                 }},confirmButton={TextButton(enabled=trimmed.isNotBlank(),onClick={
                     if(engine.savePreset(trimmed)) save=false else m.notice.value=localized("Could not save preset. Check the name or preset limit.","Не удалось сохранить пресет. Проверь название или лимит пресетов.")
                 }) {Text(if(replaces)localized("Replace", "Заменить") else localized("Save", "Сохранить"))}},
