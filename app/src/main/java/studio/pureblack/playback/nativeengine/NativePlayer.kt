@@ -110,7 +110,8 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         val old = lastOptions
         lastOptions = options
         val changing = old?.mode != options.mode
-        if (changing && old!=null && prepared && !loading) {
+        if (changing && old!=null && (prepared || wants)) {
+            // A pending SAF open also reads wants. Clear it before a switch can finish on the speaker.
             val wasPlaying = wants
             setPlaying(false); abandonFocus()
             if (wasPlaying && options.mode==EngineMode.UsbDirect)
@@ -285,7 +286,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             if (i >= 0) { index = i; queued = null; queuedUri = null; duration = 0; rebuildTimeline(); stageNext() }
         }
         val state = j.optString("state")
-        if (state=="Paused" && wants && j.optBoolean("usb_paused")) {
+        if (state=="Paused" && (wants || resumeOnGain || focusRegistered) && j.optBoolean("usb_paused")) {
             wants=false; abandonFocus(); setAwake(false)
         }
         if (state == "Error") { fail(j.optJSONObject("last_error")?.optString("message") ?: "Engine error"); return }
@@ -336,6 +337,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             issue=if (usb?.devicePresent()==true) "UsbPermissionMissing" else "UsbDeviceMissing"
             if (issue=="UsbDeviceMissing") waitForGrantUntil=0L
             setPlaying(false); abandonFocus()
+            if (waitForGrantUntil>0L) usb?.request() // explicit Play is a user gesture
         } else {
             hasFocus = hasFocus || audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (hasFocus) focusRegistered = true
