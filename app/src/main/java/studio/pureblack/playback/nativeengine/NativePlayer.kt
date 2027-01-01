@@ -112,11 +112,27 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         return err==null
     }
 
+    private fun sendDsp(o: EngineOptions): Boolean {
+        val err=command("SetDspConfig",JSONObject().put("config",o.dsp.json()))
+        if (err!=null) reportIssue(NoticeKind.Control,err)
+        return err==null
+    }
+    private fun sendStrict(enabled: Boolean): Boolean {
+        val err=command("SetBitPerfect",JSONObject().put("enabled",enabled))
+        if (err!=null) reportIssue(NoticeKind.Control,err)
+        return err==null
+    }
+
     fun configure(options: EngineOptions) {
         // Profile activation publishes a new options value while this method is on the stack.
         // Do not process a stale emission or create two USB host receivers.
         if (released || options!=prefs.options.value) return
         val old = lastOptions
+        // Exit first: never restore boosted DSP or route options while the worker
+        // is still in strict USB mode. A busy native control queue is retried.
+        if (old?.bitPerfectRequested==true && !options.bitPerfectRequested && !sendStrict(false)) {
+            setPlaying(false); return
+        }
         lastOptions = options
         val changing = old?.mode != options.mode
         if (changing) confirmedLoads=-1L
@@ -132,17 +148,21 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             usb?.close(); usb=null; activeUsb=false
             lastLocalDevice=-1
         }
-        if (old?.volumeMode != options.volumeMode || old.volume != options.volume || changing) {
-            if (!sendLevel(options)) { setPlaying(false); return }
+        val routed=prefs.options.value // closing the old USB host can restore a local/default profile
+        if (old?.volumeMode != routed.volumeMode || old.volume != routed.volume || changing) {
+            if (!sendLevel(routed)) { lastOptions=old; setPlaying(false); return }
         }
         if (changing) {
             lastLocalDevice=-1
             command("SetOutputMode", JSONObject().put("mode",options.mode.name))?.let { reportIssue(NoticeKind.Control,it) }
             if (options.mode in setOf(EngineMode.Auto,EngineMode.UsbDirect) && usb==null) {
                 val host = UsbHostController(ctx, { fd,id,name,key ->
+                    val wasStrict=prefs.options.value.bitPerfectRequested
                     val level=prefs.useProfile(key,name,true)
-                    // FIFO of native commands: apply a non-unity policy BEFORE fd attach can reopen the route.
-                    val accepted=sendLevel(level) && NativeBindings.nAttachUsb(handle,fd,id,name).let { err ->
+                    // FIFO of native commands: restore this device's profile and quiet
+                    // level BEFORE fd attach can reopen the route. Replug cannot inherit strict.
+                    val accepted=(!wasStrict || level.bitPerfectRequested || sendStrict(false)) &&
+                        sendLevel(level) && sendDsp(level) && NativeBindings.nAttachUsb(handle,fd,id,name).let { err ->
                         if (err==null) resolveIssue(NoticeKind.UsbAccess) else reportIssue(NoticeKind.UsbAccess,err)
                         err==null
                     }
@@ -168,8 +188,17 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
                 usb=host; host.start()
             }
         }
-        if (old?.dsp != options.dsp) command("SetDspConfig",JSONObject().put("config",options.dsp.json()))?.let { reportIssue(NoticeKind.Control,it) }
-        if (old?.quality != options.quality) command("SetResamplerQuality",JSONObject().put("quality",options.quality))?.let { reportIssue(NoticeKind.Control,it) }
+        val effective=prefs.options.value
+        if (old?.dsp!=effective.dsp || old.bitPerfectRequested!=effective.bitPerfectRequested) {
+            if (!sendDsp(effective)) { lastOptions=old; setPlaying(false); return }
+        }
+        if (old?.quality != effective.quality) command("SetResamplerQuality",JSONObject().put("quality",effective.quality))?.let { reportIssue(NoticeKind.Control,it) }
+        // Entry comes AFTER safe gain and explicit DSP bypass. Native must still
+        // verify the hardware readback and exact format; requested != active.
+        if (effective.bitPerfectRequested && old?.bitPerfectRequested!=true && !sendStrict(true)) {
+            lastOptions=old; setPlaying(false); return
+        }
+        lastOptions=effective
     }
 
     fun requestUsb() {
@@ -198,9 +227,8 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private fun adjustUsb(delta:Int) {
         if (!activeUsb || usb?.attached!=true) return
         val was=prefs.options.value.volume
-        val step=(VolumeScale.position(was).roundToInt()+delta).coerceIn(0,VolumeScale.STEPS)
         beforeMute=0f
-        prefs.change { it.copy(volume=VolumeScale.gain(step.toFloat())) }
+        prefs.change { it.copy(volume=VolumeScale.adjust(was,delta)) }
         invalidateState()
     }
     override fun handleIncreaseDeviceVolume(flags:Int)=done { adjustUsb(1) }
@@ -314,6 +342,9 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         val hasSource=j.optJSONObject("source_format")!=null
         val nativeFailure=state=="Error" || j.optJSONObject("last_error")!=null
         val held=j.optBoolean("usb_paused")
+        if (prefs.options.value.bitPerfectRequested && (held || usb?.attached!=true || state=="Error"))
+            prefs.setBitPerfectRequested(false)
+        if (lastOptions!=prefs.options.value) configure(prefs.options.value)
         val live=sink.isNotEmpty() && sink!="null" && j.optJSONObject("output_format")!=null
         val remote = current && live && sink=="UsbUac" && usb?.attached==true
         if (activeUsb!=remote) { activeUsb=remote; invalidateState() }

@@ -54,6 +54,32 @@ class EngineQueueTest {
         assertFalse(NativeNotice(NoticeKind.Control,"DSP update rejected",3)
             .recovered(4,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
     }
+    @Test fun physicalVolumeButtonsMoveByTwoDbAndNeverJumpFromMute() {
+        val gain=.010f
+        assertEquals(2f,VolumeScale.db(VolumeScale.adjust(gain,1))-VolumeScale.db(gain),.0001f)
+        assertEquals(gain,VolumeScale.adjust(VolumeScale.adjust(gain,1),-1),.0000001f)
+        assertEquals(0f,VolumeScale.adjust(0f,-1),0f)
+        assertEquals(VolumeScale.gain(1f),VolumeScale.adjust(0f,1),0f)
+        assertEquals(0f,VolumeScale.adjust(VolumeScale.gain(1f),-1),0f)
+        assertEquals(1f,VolumeScale.adjust(.9f,1),0f)
+    }
+    @Test fun strictRequiresAnActualUnheldUsbRouteWithHardwareCapability() {
+        val usb=EngineOptions(mode=EngineMode.Auto,usbProfile=true)
+        assertTrue(canRequestBitPerfect(usb,"UsbUac","Master",false))
+        assertTrue(canRequestBitPerfect(usb,"UsbUac","Channels",false))
+        assertFalse(canRequestBitPerfect(usb,"UsbUac","Unavailable",false))
+        assertFalse(canRequestBitPerfect(usb,"UsbUac","Master",true))
+        assertFalse(canRequestBitPerfect(usb,"OboeShared","Master",false))
+        assertFalse(canRequestBitPerfect(usb.copy(usbProfile=false),"UsbUac","Master",false))
+    }
+    @Test fun strictDspBypassLeavesOriginalConfigurationIntact() {
+        val dsp=DspOptions(replay="Track",preamp=-4f,fallback=3f,eq=true,limiter=true,
+            bands=listOf(EqBand(enabled=true,hz=1000f,gain=2f)))
+        val flat=dsp.strictBypass()
+        assertEquals("Off",flat.replay); assertEquals(0f,flat.preamp,0f); assertEquals(0f,flat.fallback,0f)
+        assertFalse(flat.eq); assertFalse(flat.limiter); assertFalse(flat.prevent); assertFalse(flat.automatic)
+        assertEquals(dsp.bands,flat.bands); assertTrue(dsp.eq); assertEquals(-4f,dsp.preamp,0f)
+    }
     @Test fun noWrapAtEndUnlessRepeated() {
         assertEquals(1,nextQueueIndex(0,2,false,false))
         assertNull(nextQueueIndex(1,2,false,false))
