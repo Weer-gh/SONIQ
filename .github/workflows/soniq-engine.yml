@@ -207,10 +207,11 @@ jobs:
           fi
           "$adb_bin" install -r -t "$apk"
           "$adb_bin" install -r -t "$test_apk"
-          classes=studio.pureblack.EngineBridgeTest,studio.pureblack.EngineDetailsUiTest
+          suite=(studio.pureblack.EngineBridgeTest studio.pureblack.EngineDetailsUiTest studio.pureblack.EngineVolumeProfileTest)
+          classes=$(IFS=,; echo "${suite[*]}")
           "$adb_bin" shell am instrument -w -r -e class "$classes" \
             studio.pureblack.enginepreview.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$RUNNER_TEMP/smoke.txt"
-          for class in studio.pureblack.EngineBridgeTest studio.pureblack.EngineDetailsUiTest; do
+          for class in "${suite[@]}"; do
             grep -Fx "INSTRUMENTATION_STATUS: class=$class" "$RUNNER_TEMP/smoke.txt" >/dev/null
           done
           if grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$RUNNER_TEMP/smoke.txt"; then
