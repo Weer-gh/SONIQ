@@ -2,6 +2,7 @@ package studio.pureblack.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.*
@@ -196,6 +197,13 @@ class StudioService : MediaSessionService() {
                 val rates=j?.optJSONArray("device_supported_rates")
                 DeviceSpecs(cfg.profileName,"USB",rates?.let { a -> (0 until a.length()).mapNotNull { i -> a.optInt(i).takeIf { it>0 } } }.orEmpty(),
                     emptyList(),emptyList())
+            } else if (stream!=null && actual?.startsWith("Oboe")==true) {
+                // Only report the actual Android device id from the opened Oboe stream,
+                // not a guessed connected DAC. Rates/encodings are advertised capabilities;
+                // stream still reports mixer PCM, not an asserted physical DAC bit depth.
+                val id=j?.optInt("android_device_id",-1) ?: -1
+                if (id>0) getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .firstOrNull { it.id==id }?.specs("Android") else null
             } else null
             app.output.value = OutputState(stream=stream,device=device,currentDevice=device!=null,route = actual ?: "SONIQ",
                 status = if (status?.optString("status") == "Active") "Bit-perfect" else "Bit-perfect: " + (status?.optString("reason") ?: "—"),

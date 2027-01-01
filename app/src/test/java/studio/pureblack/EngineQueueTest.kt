@@ -3,7 +3,7 @@ package studio.pureblack
 import org.junit.Assert.*
 import org.junit.Test
 import studio.pureblack.engine.*
-import studio.pureblack.playback.nativeengine.nextQueueIndex
+import studio.pureblack.playback.nativeengine.*
 
 class EngineQueueTest {
     @Test fun directlyConnectingADacNeverInheritsUnityGainFromAndroid() {
@@ -32,6 +32,27 @@ class EngineQueueTest {
     @Test fun directProfileNeverSwitchesToUnityPassthrough() {
         val usb=EngineOptions(mode=EngineMode.Auto,volumeMode=LevelMode.Software,volume=.014f,usbProfile=true)
         assertEquals(usb,usb.selectVolumeMode(LevelMode.SystemPassthrough))
+    }
+    @Test fun nativeQueueWaitsForCurrentSuccessfulAcknowledgement() {
+        assertFalse(canStageNativeTrack(false,"Playing",true,false,false))
+        assertFalse(canStageNativeTrack(true,"Loading",true,false,false))
+        assertFalse(canStageNativeTrack(true,"Error",false,true,false))
+        assertFalse(canStageNativeTrack(true,"Playing",true,true,false))
+        assertFalse(canStageNativeTrack(true,"Paused",true,false,true))
+        assertTrue(canStageNativeTrack(true,"Paused",true,false,false))
+        assertTrue(canStageNativeTrack(true,"Playing",true,false,false))
+    }
+    @Test fun aSuccessfulRecoveryRetiresOldNoticeButNotOtherStillRelevantErrors() {
+        val open=NativeNotice(NoticeKind.Load,"No active track",3)
+        assertFalse(open.recovered(4,false,true,"Playing",EngineMode.Oboe,"OboeShared",true))
+        assertFalse(open.recovered(3,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
+        assertTrue(open.recovered(4,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
+        val grant=NativeNotice(NoticeKind.UsbAccess,"UsbPermissionMissing",3)
+        assertFalse(grant.recovered(4,true,true,"Playing",EngineMode.Auto,"OboeShared",true))
+        assertTrue(grant.recovered(4,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
+        assertTrue(grant.recovered(4,true,true,"Playing",EngineMode.Auto,"UsbUac",true))
+        assertFalse(NativeNotice(NoticeKind.Control,"DSP update rejected",3)
+            .recovered(4,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
     }
     @Test fun noWrapAtEndUnlessRepeated() {
         assertEquals(1,nextQueueIndex(0,2,false,false))

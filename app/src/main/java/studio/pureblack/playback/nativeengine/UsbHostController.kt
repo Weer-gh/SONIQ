@@ -113,7 +113,8 @@ class UsbHostController(
             val identity="${dev.vendorId}:${dev.productId}:${dev.version}:$name:$serial"
             accepted = onAttach(opened.fileDescriptor, dev.deviceId, name, outputKey("usb",identity))
             if (accepted) { connection = opened; current = dev.deviceId }
-            else onIssue("UsbDescriptorUnsupported")
+            // Rejected attachment callback already reports its exact native error.
+            // Do not replace it with a generic unsupported-format notice.
         } catch (_: RuntimeException) {
             onIssue("UsbOpenFailed")
         } finally { if (!accepted) opened.close() }

@@ -40,8 +40,11 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private var queuedUri: String? = null
     private var sequence = 0L
     private var acceptedLoads = 0L
+    private var confirmedLoads = -1L
     private var error: PlaybackException? = null
-    private var issue: String? = null
+    private var issue: NativeNotice? = null
+    private fun reportIssue(kind: NoticeKind, message: String) { issue=NativeNotice(kind,message,generation) }
+    private fun resolveIssue(kind: NoticeKind) { if (issue?.kind==kind) issue=null }
     private var lastOptions: EngineOptions? = null
     private var usb: UsbHostController? = null
     private val audio = ctx.getSystemService(AudioManager::class.java)
@@ -105,7 +108,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         val mode=if (guardUsb) LevelMode.Software else o.volumeMode
         val gain=if (guardUsb) minOf(o.volume,VolumeScale.NEW_USB_GAIN) else o.volume
         val err = command("SetVolume",JSONObject().put("mode",mode.name).put("value_linear",gain.toDouble()))
-        if (err != null) issue = err
+        if (err != null) reportIssue(NoticeKind.Control,err)
         return err==null
     }
 
@@ -116,6 +119,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         val old = lastOptions
         lastOptions = options
         val changing = old?.mode != options.mode
+        if (changing) confirmedLoads=-1L
         if (changing && old!=null && (prepared || wants)) {
             // A pending SAF open also reads wants. Clear it before a switch can finish on the speaker.
             val wasPlaying = wants
@@ -133,12 +137,15 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         }
         if (changing) {
             lastLocalDevice=-1
-            command("SetOutputMode", JSONObject().put("mode",options.mode.name))?.let { issue = it }
+            command("SetOutputMode", JSONObject().put("mode",options.mode.name))?.let { reportIssue(NoticeKind.Control,it) }
             if (options.mode in setOf(EngineMode.Auto,EngineMode.UsbDirect) && usb==null) {
                 val host = UsbHostController(ctx, { fd,id,name,key ->
                     val level=prefs.useProfile(key,name,true)
                     // FIFO of native commands: apply a non-unity policy BEFORE fd attach can reopen the route.
-                    val accepted=sendLevel(level) && NativeBindings.nAttachUsb(handle,fd,id,name).let { issue=it; it==null }
+                    val accepted=sendLevel(level) && NativeBindings.nAttachUsb(handle,fd,id,name).let { err ->
+                        if (err==null) resolveIssue(NoticeKind.UsbAccess) else reportIssue(NoticeKind.UsbAccess,err)
+                        err==null
+                    }
                     beforeMute=0f
                     if (accepted && waitForGrantUntil>SystemClock.elapsedRealtime()) {
                         waitForGrantUntil=0L
@@ -153,16 +160,16 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
                     // Detach is acknowledged by the worker: snapshot the USB pipe/fault before Pause parks it.
                     wants=false
                     if (!released) { abandonFocus(); setAwake(false) }
-                    command("DetachUsbDevice",JSONObject().put("device_id",id))?.let { issue = it }
-                    if (!released) { command("Pause")?.let { issue=it }; invalidateState() }
+                    command("DetachUsbDevice",JSONObject().put("device_id",id))?.let { reportIssue(NoticeKind.UsbAccess,it) }
+                    if (!released) { command("Pause")?.let { reportIssue(NoticeKind.Control,it) }; invalidateState() }
                     lastLocalDevice=-1
                     prefs.forgetRoute()
-                }, { issue=it; waitForGrantUntil=0L })
+                }, { reportIssue(NoticeKind.UsbAccess,it); waitForGrantUntil=0L })
                 usb=host; host.start()
             }
         }
-        if (old?.dsp != options.dsp) command("SetDspConfig",JSONObject().put("config",options.dsp.json()))?.let { issue = it }
-        if (old?.quality != options.quality) command("SetResamplerQuality",JSONObject().put("quality",options.quality))?.let { issue = it }
+        if (old?.dsp != options.dsp) command("SetDspConfig",JSONObject().put("config",options.dsp.json()))?.let { reportIssue(NoticeKind.Control,it) }
+        if (old?.quality != options.quality) command("SetResamplerQuality",JSONObject().put("quality",options.quality))?.let { reportIssue(NoticeKind.Control,it) }
     }
 
     fun requestUsb() {
@@ -208,9 +215,13 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             invalidateState()
         }
     }
-    private fun fail(message: String) {
+    private fun fail(message: String, localIssue: Boolean = true) {
         playback = Player.STATE_IDLE; wants = false; prepared = false; loading = false
-        error = PlaybackException(message,null,PlaybackException.ERROR_CODE_UNSPECIFIED); issue = message
+        error = PlaybackException(message,null,PlaybackException.ERROR_CODE_UNSPECIFIED)
+        confirmedLoads=-1L; nextGeneration++; queued=null; queuedUri=null
+        // The worker's current last_error is authoritative. Do not copy it into a
+        // permanent Android notice that survives a successful new route/load.
+        if (localIssue) reportIssue(NoticeKind.Load,message)
         abandonFocus(); setAwake(false); invalidateState()
     }
     @Suppress("WakelockTimeout")
@@ -256,7 +267,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         queued = null; queuedUri = null
     }
     private fun stageNext() {
-        if (!prepared || loading) return
+        if (!prepared || loading || confirmedLoads!=acceptedLoads) return
         val next = nextIndex()?.let(items::get)
         if (next?.mediaId == queued && next?.sourceUri == queuedUri) return
         clearNext()
@@ -265,14 +276,21 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         queued = next.mediaId; queuedUri = next.sourceUri
         open(next) { afd, e ->
             if (g != nextGeneration || !prepared) return@open
+            if (loading || confirmedLoads!=acceptedLoads) {
+                // No longer the acknowledged route. Retry staging after the new
+                // snapshot instead of enqueueing into a failed/pending decoder.
+                queued=null; queuedUri=null; nextGeneration++
+                return@open
+            }
             val err = if (afd == null) e?.message ?: "File unavailable" else
                 NativeBindings.nLoadFd(handle,afd.parcelFileDescriptor.fd,afd.startOffset,afd.declaredLength,0,false,true)
-            if (err != null) { issue = err; /* EOF will retry as an explicit track change */ }
+            if (err != null) { reportIssue(NoticeKind.Queue,err); /* EOF will retry as an explicit track change */ }
+            else resolveIssue(NoticeKind.Queue)
         }
     }
     private fun load() {
         val item = items.getOrNull(index) ?: return
-        clearNext(); generation++; val g = generation
+        clearNext(); generation++; confirmedLoads=-1L; val g = generation
         error = null; duration = 0; sequence = 0
         // Silence the previous decoder immediately while a content provider resolves the next fd.
         command("Stop"); loading = true; playback = Player.STATE_BUFFERING
@@ -282,29 +300,39 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             if (afd == null) { fail(e?.message ?: "File unavailable"); return@open }
             val err = NativeBindings.nLoadFd(handle,afd.parcelFileDescriptor.fd,afd.startOffset,afd.declaredLength,pos,wants,false)
             if (err != null) { fail(err); return@open }
-            acceptedLoads++; loading = false; stageNext()
+            acceptedLoads++; loading = false
+            // Submission is not success; the native worker may still be opening the
+            // DAC. Queue only once that same load is acknowledged by the snapshot.
         }
     }
     private fun poll() {
         val j = JSONObject(NativeBindings.nSnapshot(handle))
         check(j.optInt("contract_version") == 1) { "Unsupported engine contract" }
         val sink=j.optString("active_sink")
-        val remote = sink=="UsbUac" && usb?.attached==true
+        val state=j.optString("state")
+        val current=prepared && !loading && j.optLong("load_sequence")==acceptedLoads
+        val hasSource=j.optJSONObject("source_format")!=null
+        val nativeFailure=state=="Error" || j.optJSONObject("last_error")!=null
+        val held=j.optBoolean("usb_paused")
+        val live=sink.isNotEmpty() && sink!="null" && j.optJSONObject("output_format")!=null
+        val remote = current && live && sink=="UsbUac" && usb?.attached==true
         if (activeUsb!=remote) { activeUsb=remote; invalidateState() }
-        if (!remote && sink.startsWith("Oboe")) localProfile(j.optInt("android_device_id",-1))
-        prefs.report.value = EngineReport(true,j,issue)
-        if (!prepared || loading || j.optLong("load_sequence") != acceptedLoads) return
+        if (current && !remote && live && sink.startsWith("Oboe")) localProfile(j.optInt("android_device_id",-1))
+        val ready=canStageNativeTrack(current,state,hasSource,nativeFailure,held)
+        confirmedLoads=if (ready) acceptedLoads else -1L
+        issue=issue?.takeUnless { it.recovered(generation,ready,live,state,prefs.options.value.mode,sink,hasFocus) }
+        prefs.report.value = EngineReport(true,j,issue?.message)
+        if (!current) return
         val seq = j.optLong("track_sequence")
         if (seq > sequence) {
             val i = items.indexOfFirst { it.mediaId == queued }
             sequence = seq
-            if (i >= 0) { index = i; queued = null; queuedUri = null; duration = 0; rebuildTimeline(); stageNext() }
+            if (i >= 0) { index = i; queued = null; queuedUri = null; duration = 0; rebuildTimeline() }
         }
-        val state = j.optString("state")
-        if (state=="Paused" && (wants || resumeOnGain || focusRegistered) && j.optBoolean("usb_paused")) {
+        if (state=="Paused" && (wants || resumeOnGain || focusRegistered) && held) {
             wants=false; abandonFocus(); setAwake(false)
         }
-        if (state == "Error") { fail(j.optJSONObject("last_error")?.optString("message") ?: "Engine error"); return }
+        if (state == "Error") { fail(j.optJSONObject("last_error")?.optString("message") ?: "Engine error",localIssue=false); return }
         if (j.optBoolean("ended")) {
             val n = nextIndex()
             if (n != null) { index = n; pos = 0; load() }
@@ -315,6 +343,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             val d = j.optLong("duration_ms")
             if (d > 0 && duration != d) { duration = d; rebuildTimeline() }
             setAwake(wants && (state == "Playing" || state == "Buffering"))
+            if (ready) stageNext()
         }
         invalidateState()
     }
@@ -349,15 +378,24 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         else if (prefs.options.value.mode==EngineMode.UsbDirect && usb?.attached!=true) {
             // Preserve a recent explicit play intent for the permission dialog only.
             waitForGrantUntil=SystemClock.elapsedRealtime()+30_000L
-            issue=if (usb?.devicePresent()==true) "UsbPermissionMissing" else "UsbDeviceMissing"
-            if (issue=="UsbDeviceMissing") waitForGrantUntil=0L
+            val missing=if (usb?.devicePresent()==true) "UsbPermissionMissing" else "UsbDeviceMissing"
+            reportIssue(NoticeKind.UsbAccess,missing)
+            if (missing=="UsbDeviceMissing") waitForGrantUntil=0L
             setPlaying(false); abandonFocus()
             if (waitForGrantUntil>0L) usb?.request() // explicit Play is a user gesture
         } else {
             hasFocus = hasFocus || audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             if (hasFocus) focusRegistered = true
-            if (!hasFocus) { issue = "AudioFocusDenied"; setPlaying(false) }
-            else { setPlaying(true, explicit=true); if (playback == Player.STATE_ENDED && items.isNotEmpty()) { pos = 0; prepared = true; load() } }
+            if (!hasFocus) { reportIssue(NoticeKind.Focus,"AudioFocusDenied"); setPlaying(false) }
+            else {
+                // Media-session Play (headphone/notification too) may arrive after an
+                // open error. Prepare the selected track again before the explicit Play.
+                if (!prepared && items.isNotEmpty()) {
+                    if (playback==Player.STATE_ENDED) pos=0
+                    prepared=true; load()
+                }
+                setPlaying(true, explicit=true)
+            }
         }
     }
     override fun handlePrepare() = done { if (!prepared && items.isNotEmpty()) { prepared = true; load() } }
@@ -371,7 +409,7 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
         }
     }
     private fun stopInternal() {
-        waitForGrantUntil=0L; generation++; clearNext(); command("Stop"); prepared = false; loading = false
+        waitForGrantUntil=0L; generation++; confirmedLoads=-1L; clearNext(); command("Stop"); prepared = false; loading = false
         playback = Player.STATE_IDLE; wants = false; error = null; abandonFocus(); setAwake(false)
     }
     override fun handleStop() = done { stopInternal() }

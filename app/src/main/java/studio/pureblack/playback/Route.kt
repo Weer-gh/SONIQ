@@ -25,7 +25,7 @@ private fun pcmName(encoding: Int) = when (encoding) {
     else -> null
 }
 
-private fun AudioDeviceInfo.specs(name: String): DeviceSpecs {
+internal fun AudioDeviceInfo.specs(name: String): DeviceSpecs {
     val connection = when (type) {
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth SCO"
