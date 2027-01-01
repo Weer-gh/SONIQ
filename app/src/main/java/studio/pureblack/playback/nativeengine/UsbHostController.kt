@@ -61,7 +61,10 @@ class UsbHostController(
                 val dev = detected.firstOrNull { it.deviceId == id } ?: return
                 if (permitted(dev)) attach(dev) else onIssue("UsbPermissionMissing")
             } else if (current == null) {
-                detected.firstOrNull { permitted(it) }?.let(::attach)
+                val dev=detected.firstOrNull { permitted(it) }
+                if (dev!=null) attach(dev)
+                else if (detected.isNotEmpty() && intent.action==UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                    onIssue("UsbPermissionMissing")
             }
         }
     }

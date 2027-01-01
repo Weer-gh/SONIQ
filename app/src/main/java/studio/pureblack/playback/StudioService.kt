@@ -190,7 +190,14 @@ class StudioService : MediaSessionService() {
             val stream=fmt?.takeIf { it.optInt("sample_rate")>0 && it.optInt("channels")>0 }?.let {
                 "PCM · ${it.optString("sample_format")} · ${rateKhz(it.optInt("sample_rate"))} kHz · ${it.optInt("channels")} ch"
             }
-            app.output.value = OutputState(stream=stream,currentDevice=stream!=null,route = j?.takeUnless { it.isNull("active_sink") }?.getString("active_sink") ?: "SONIQ",
+            val actual=j?.takeUnless { it.isNull("active_sink") }?.getString("active_sink")
+            val cfg=app.engine.options.value
+            val device=if (stream!=null && actual=="UsbUac" && cfg.usbProfile && cfg.profileName!=null) {
+                val rates=j?.optJSONArray("device_supported_rates")
+                DeviceSpecs(cfg.profileName,"USB",rates?.let { a -> (0 until a.length()).mapNotNull { i -> a.optInt(i).takeIf { it>0 } } }.orEmpty(),
+                    emptyList(),emptyList())
+            } else null
+            app.output.value = OutputState(stream=stream,device=device,currentDevice=device!=null,route = actual ?: "SONIQ",
                 status = if (status?.optString("status") == "Active") "Bit-perfect" else "Bit-perfect: " + (status?.optString("reason") ?: "—"),
                 detail = report.issue ?: j?.optJSONObject("last_error")?.optString("message").orEmpty())
             return
