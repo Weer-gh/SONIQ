@@ -95,12 +95,13 @@ class EngineSettings(context: Context) {
     internal fun useProfile(key:String,name:String?,usb:Boolean): EngineOptions {
         if (key==profileKey) return mutable.value
         val legacy = usb && disk.contains("legacy-direct") && !disk.contains("v:$key")
-        val defaultMode = if (usb) LevelMode.Software else LevelMode.SystemPassthrough
+        val prior=mutable.value
+        val defaultMode = if (usb || prior.volumeMode!=LevelMode.SystemPassthrough) LevelMode.Software else LevelMode.SystemPassthrough
         val mode = savedMode("m:$key",if (legacy) savedMode("legacy-direct-mode",defaultMode) else defaultMode).let {
             if (usb && it==LevelMode.SystemPassthrough) LevelMode.Software else it
         }
         val gain = disk.getFloat("v:$key",if (legacy) disk.getFloat("legacy-direct",VolumeScale.NEW_USB_GAIN)
-            else if (usb || mode!=LevelMode.SystemPassthrough) VolumeScale.NEW_USB_GAIN else 1f)
+            else if (usb) VolumeScale.NEW_USB_GAIN else if (mode!=LevelMode.SystemPassthrough) prior.volume else 1f)
         val safe = if (usb) VolumeScale.reconnect(gain) else gain.coerceIn(0f,1f)
         profileKey=key
         if (legacy) disk.edit().putFloat("v:$key",safe).putString("m:$key",mode.name)
