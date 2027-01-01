@@ -151,7 +151,7 @@ jobs:
         with:
           name: ${{ needs.sign-preview.result == 'success' && 'soniq-engine-preview' || 'soniq-engine-debug' }}
           path: dist
-      - name: Run actual Android JNI smoke test without a USB DAC
+      - name: Run actual Android engine, profile and EQ UI tests without a USB DAC
         timeout-minutes: 18
         shell: bash
         run: |
@@ -207,7 +207,7 @@ jobs:
           fi
           "$adb_bin" install -r -t "$apk"
           "$adb_bin" install -r -t "$test_apk"
-          suite=(studio.pureblack.EngineBridgeTest studio.pureblack.EngineDetailsUiTest studio.pureblack.EngineVolumeProfileTest)
+          suite=(studio.pureblack.EngineBridgeTest studio.pureblack.EngineDetailsUiTest studio.pureblack.EngineVolumeProfileTest studio.pureblack.EqGraphUiTest)
           classes=$(IFS=,; echo "${suite[*]}")
           "$adb_bin" shell am instrument -w -r -e class "$classes" \
             studio.pureblack.enginepreview.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$RUNNER_TEMP/smoke.txt"
