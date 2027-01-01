@@ -37,7 +37,7 @@ internal fun engineReason(key: String) = when (key) {
     "FormatConverted" -> localized("Sample format converted","Преобразован формат")
     "DspEnabled" -> localized("DSP changes samples","Включена обработка DSP")
     "ResamplerActive" -> localized("Resampling active","Активен ресемплер")
-    "UsbPermissionMissing" -> localized("No USB permission","Нет разрешения USB")
+    "UsbPermissionMissing" -> localized("No USB permission. Connect the DAC and allow USB access.","Нет разрешения USB. Подключи ЦАП и разреши доступ к USB.")
     "UsbDescriptorUnsupported" -> localized("USB format unsupported","Формат USB не поддерживается")
     "FirmwareFallback" -> localized("System fallback","Резервный вывод")
     "UnverifiedRoute" -> localized("Route not verifiable","Тракт не подтверждён")
@@ -48,14 +48,36 @@ internal fun engineReason(key: String) = when (key) {
     "AudioFocusDenied" -> localized("Audio focus denied","Нет аудиофокуса")
     "UsbOpenFailed" -> localized("Could not open DAC","Не удалось открыть ЦАП")
     "UsbPermissionPending" -> localized("Waiting for Android USB permission","Ожидаем разрешение Android на USB")
+    "DeviceDisconnected", "USB disconnected", "USB device detached", "USB: Disconnected" ->
+        localized("Audio device disconnected","Аудиоустройство отключено")
+    "USB transport stopped" -> localized("USB audio transfer stopped","Передача звука по USB остановлена")
+    "USB disconnected; using Android output" -> localized("USB disconnected; using Android output","USB отключён; используется вывод Android")
+    "Audio route disconnected repeatedly" -> localized("Audio route disconnected repeatedly","Аудиоустройство неоднократно отключалось")
+    "Engine error" -> localized("Audio engine error","Ошибка аудиодвижка")
+    "Native engine unavailable" -> localized("Native engine unavailable","Нативный аудиодвижок недоступен")
+    "UnsupportedFormat" -> localized("Unsupported audio format","Формат звука не поддерживается")
+    "SinkUnavailable" -> localized("Audio output unavailable","Вывод звука недоступен")
+    "USB actual format differs from negotiation" -> localized("DAC format differs from negotiation","Формат ЦАП не совпадает с согласованным")
+    "Noncanonical USB PCM format" -> localized("Unsupported USB PCM packing","Неподдерживаемая упаковка PCM по USB")
+    "Oboe could not open this device" -> localized("Oboe could not open this device","Oboe не смог открыть это устройство")
     else -> when {
         key.contains("using software gain",ignoreCase=true) -> localized("Hardware volume unavailable; SONIQ is adjusting the samples instead.",
             "Аппаратная громкость недоступна. Уровень меняет SONIQ.")
-        key.contains("No permitted USB DAC", ignoreCase=true) -> localized("Connect the DAC and allow USB access.", "Подключи ЦАП и разреши доступ к USB.")
+        key.contains("No permitted USB DAC", ignoreCase=true) -> engineReason("UsbPermissionMissing")
+        key.startsWith("USB: ShortPacket") -> localized("Short USB packet", "Короткий пакет USB") + " · " + key
+        key.startsWith("USB: Packet") -> localized("USB packet error", "Ошибка USB-пакета") + " · " + key
+        key.startsWith("USB: Transfer") || key.startsWith("USB: Transport") ->
+            localized("USB transfer error", "Ошибка передачи USB") + " · " + key
+        key == "USB: InvalidFeedback" -> localized("Invalid DAC clock feedback", "Некорректная обратная связь частоты ЦАП")
+        key.startsWith("UsbPermissionMissing:") -> engineReason("UsbPermissionMissing")
+        key.startsWith("UsbDescriptorUnsupported:") -> engineReason("UsbDescriptorUnsupported") + " · " + key.substringAfter(": ")
+        key.startsWith("SinkUnavailable:") -> engineReason("SinkUnavailable") + " · " + key.substringAfter(": ")
+        key.startsWith("DeviceDisconnected:") -> engineReason("DeviceDisconnected") + " · " + key.substringAfter(": ")
+        key.startsWith("UnsupportedFormat:") -> engineReason("UnsupportedFormat") + " · " + key.substringAfter(": ")
         else -> key
     }
 }
-private fun stateLabel(key:String) = when(key) {
+internal fun stateLabel(key:String) = when(key) {
     "Idle" -> localized("Idle","Остановлен")
     "Loading" -> localized("Loading","Загрузка")
     "Playing" -> localized("Playing","Воспроизведение")
@@ -65,6 +87,37 @@ private fun stateLabel(key:String) = when(key) {
     else -> key
 }
 private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.opt(k)?.toString() ?: "—"
+
+internal fun nativeStreamLabel(j: JSONObject?): String = nativePcmLabel(j?.optJSONObject("output_format")) ?: when (j.field("state")) {
+    "Idle", "Paused", "Error" -> localized("No stream open", "Поток не открыт")
+    "Loading", "Buffering" -> localized("Negotiating stream format", "Согласование формата потока")
+    else -> localized("Format not reported", "Формат потока не указан")
+}
+
+internal fun nativeBitPerfectLabel(j: JSONObject?): String {
+    val bit = j?.optJSONObject("bit_perfect_status") ?: return localized("Not verified", "Не подтверждён")
+    if (bit.optString("status") == "Active" && nativePcmLabel(j?.optJSONObject("output_format")) == null)
+        return localized("Not verified", "Не подтверждён")
+    if (j.field("state") != "Playing" && (bit.optString("status") == "Active" || bit.optString("reason") == "StreamTransition"))
+        return localized("Not currently verified", "Сейчас не подтверждён") + " · " + stateLabel(j.field("state"))
+    return if (bit.optString("status") == "Active") engineReason("Active") else engineReason(bit.field("reason"))
+}
+
+internal fun engineNotices(report: EngineReport): List<String> {
+    val j = report.snapshot
+    val err = j?.optJSONObject("last_error")
+    // Keep diagnostic details while localising the common code/permission/transport reasons.
+    val error = err?.let { e ->
+        val code = e.field("code")
+        val message = e.field("message")
+        if (code != "—") "$code: $message" else message
+    }
+    return listOfNotNull(report.issue, j.field("warning"), error)
+        .filter { it.isNotBlank() && it != "—" }.map(::engineReason).distinct()
+}
+
+private fun usbPausedMessage() = localized("USB output stopped. Reconnect the DAC or choose another output, then resume playback.",
+    "Вывод USB остановлен. Подключи ЦАП или выбери другой вывод, затем продолжи воспроизведение.")
 
 @Composable fun EngineScreen(m: StudioModel, back: () -> Unit) {
     val opts by m.studio.engine.options.collectAsStateWithLifecycle()
@@ -102,8 +155,10 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
                             EngineMode.Auto -> localized("Uses a permitted DAC when available; otherwise uses Oboe.", "Если доступен ЦАП с разрешением, используется USB. Иначе используется Oboe.")
                             EngineMode.UsbDirect -> localized("Bypasses the Android mixer. Connect your DAC, then allow USB access.", "В обход микшера Android. Подключи ЦАП и разреши доступ к USB.")
                         },lines = 5)
-                    if (opts.mode in listOf(EngineMode.Auto, EngineMode.UsbDirect))
-                        report.issue?.takeIf { it.isNotBlank() }?.let { Label(engineReason(it), lines=4) }
+                    if (opts.mode in listOf(EngineMode.Auto, EngineMode.UsbDirect)) {
+                        if (report.snapshot?.optBoolean("usb_paused") == true) Label(usbPausedMessage(), lines=4)
+                        engineNotices(report).forEach { Label(it, lines=4) }
+                    }
                     NativeBindings.loadError?.let { error ->
                         Label(localized("Engine load error (not a USB connection issue):",
                             "Ошибка загрузки движка (не связана с подключением USB):") + " " + error, lines = 6)
@@ -202,22 +257,21 @@ private fun gainLabel(gain: Float): String = when {
     val report by m.studio.engine.report.collectAsStateWithLifecycle()
     val legacy by m.studio.output.collectAsStateWithLifecycle()
     val j = report.snapshot
-    EnginePanel(localized("Live signal path","Тракт в реальном времени")) {
+    EnginePanel(localized("Playback signal path","Тракт воспроизведения")) {
         Info(localized("Output","Вывод"), if (report.native) sinkLabel(j.field("active_sink")) else "Media3")
         if (!report.native) {
             Info(localized("Route","Маршрут"),displayLabel(legacy.route))
             Info(localized("Output PCM","Выходной PCM"),legacy.stream ?: "—")
             Info("Bit-perfect",localized("Not verified","Не подтверждён"))
         } else {
-            val src = j?.optJSONObject("source_format"); val out = j?.optJSONObject("output_format")
+            val src = j?.optJSONObject("source_format")
             Info(localized("State","Состояние"),stateLabel(j.field("state")))
             Info(localized("Position / duration","Позиция / длина"),time(j?.optLong("position_ms")) + " / " + time(j?.optLong("duration_ms")))
             Info(localized("Source codec","Кодек"),src.field("codec"))
             Info(localized("Source PCM","Исходный PCM"),if(src==null) "—" else "${src.field("sample_rate")} Hz · ${src.field("bit_depth")} bit · ${src.field("channels")} ch")
             Info(localized("Bitrate","Битрейт"),src.field("bitrate_kbps") + " kbps")
-            Info(localized("Output PCM","Выходной PCM"), nativePcmLabel(out) ?: "—")
-            val bit = j?.optJSONObject("bit_perfect_status")
-            Info("Bit-perfect", if (bit?.optString("status") == "Active") engineReason("Active") else engineReason(bit.field("reason")))
+            Info(localized("Output PCM","Выходной PCM"), nativeStreamLabel(j))
+            Info("Bit-perfect", nativeBitPerfectLabel(j))
             val rates = j?.optJSONArray("device_supported_rates")
             Info(localized("DAC rates (Hz)","Частоты ЦАП (Гц)"),rates?.let { a -> (0 until a.length()).joinToString(" · ") { a.getString(it) } }?.ifEmpty { "—" } ?: "—")
             val stages = j?.optJSONObject("dsp_active_stages")
@@ -234,9 +288,8 @@ private fun gainLabel(gain: Float): String = when {
                 Info(localized("Last USB fault","Последний сбой USB"), engineReason(it))
             }
         }
-        listOfNotNull(report.issue,j?.takeUnless { it.isNull("warning") }?.getString("warning"),j?.optJSONObject("last_error")?.optString("message")).distinct().forEach {
-            Info(localized("Notice","Сообщение"),engineReason(it))
-        }
+        if (j?.optBoolean("usb_paused") == true) Label(usbPausedMessage(), lines=5)
+        engineNotices(report).forEach { Info(localized("Notice","Сообщение"),it) }
     }
 }
 private fun dBField(j: JSONObject?, key: String): String = j?.optDouble(key)?.takeIf { it.isFinite() }

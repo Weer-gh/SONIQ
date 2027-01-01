@@ -53,16 +53,18 @@ import studio.pureblack.playback.rateKhz
             DetailsSection(localized("Current audio stream", "Текущий аудиопоток")) {
                 // Use the same live native format that the signal-path screen uses, never infer PCM from the file.
                 val j = engine.snapshot
-                val stream = if (engine.native) nativePcmLabel(j?.optJSONObject("output_format")) else output.stream
+                val stream = if (engine.native) nativeStreamLabel(j) else output.stream
                 DetailLine(localized("Player output", "Вывод плеера"), stream?.replace("кан.", localized("ch.", "кан."))
                     ?: localized("Format not reported", "Формат потока не указан"))
                 if (engine.native) {
                     DetailLine(localized("Audio route", "Маршрут"), sinkLabel(j?.takeUnless { it.isNull("active_sink") }?.optString("active_sink") ?: "—"))
-                    j?.optJSONObject("bit_perfect_status")?.let { bit ->
-                        DetailLine("Bit-perfect", engineReason(if(bit.optString("status")=="Active") "Active" else bit.optString("reason","—")))
+                    DetailLine(localized("State", "Состояние"), stateLabel(j?.optString("state", "—") ?: "—"))
+                    DetailLine("Bit-perfect", nativeBitPerfectLabel(j))
+                    val usbFault = j?.takeUnless { it.isNull("last_usb_fault") }?.optString("last_usb_fault")
+                    usbFault?.takeIf { it.isNotBlank() }?.let {
+                        DetailLine(localized("Last USB fault", "Последний сбой USB"), engineReason(it))
                     }
-                    val notice = engine.issue ?: j?.optJSONObject("last_error")?.optString("message")
-                    notice?.takeIf { it.isNotBlank() }?.let { Text(engineReason(it), color=Soft, fontSize=12.sp) }
+                    engineNotices(engine).forEach { Text(it, color=Soft, fontSize=12.sp) }
                 } else {
                     DetailLine(localized("Audio route", "Маршрут"), displayLabel(output.route))
                     if (output.detail.isNotEmpty()) {
