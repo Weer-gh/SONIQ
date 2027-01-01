@@ -132,6 +132,7 @@ fn command(h: u64, json: &str) -> Result<(), E> {
         serde_json::from_str(json).map_err(|e| err(ErrCode::InvalidArgument, e.to_string()))?;
     match v.get("type").and_then(|v| v.as_str()) {
         Some("ClearNext") => return submit(h, Action::ClearNext),
+        Some("ResumeAfterFocus") => return submit(h, Action::ResumeAfterFocus),
         Some("SetResamplerQuality") => {
             let q = serde_json::from_value(v.get("quality").cloned().unwrap_or_default())
                 .map_err(|e| err(ErrCode::InvalidArgument, e.to_string()))?;

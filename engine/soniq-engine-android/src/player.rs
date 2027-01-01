@@ -41,6 +41,7 @@ pub(crate) enum Action {
     Load(Source, u64, bool),
     Queue(Source),
     ClearNext,
+    ResumeAfterFocus,
     Control(EngineCommand),
     Quality(Quality),
     Attach(OwnedFd, i32),
@@ -480,7 +481,16 @@ impl Player {
         let Some(p) = self.pipe.as_mut() else {
             return self.reopen(pos);
         };
-        p.route.fade_down();
+        let quiescent = p.route.fade_down();
+        if !quiescent || p.route.faulted() {
+            // Do not change the generation while an old callback may still
+            // consume media. On USB, never turn a failed seek into speaker playback.
+            if p.route.kind == ActiveSink::UsbUac {
+                self.park_usb_fault("USB output did not quiesce".into())?;
+                return self.reopen(pos);
+            }
+            return self.reopen(pos);
+        }
         p.transition(&mut self.view.track_sequence);
         let mut at = pos.unwrap_or_else(|| p.position());
         if p.visible.duration > 0 {
@@ -495,18 +505,20 @@ impl Player {
         } else {
             p.track.dec.seek_ms(at)?;
         }
-        // Old queued USB packets may still be in flight. Anchor the new media
-        // epoch after them, not at the last completed packet's position.
-        let played = p.route.clock.rendered.load(Ordering::Acquire);
+        // Old queued USB packets may still be in flight after the bounded
+        // drain. The render counter is submitted/consumed *media* frames;
+        // written() is the completed counter. Anchor after all old media so
+        // those completions cannot advance the newly positioned track.
+        let scheduled_media = p.route.clock.rendered.load(Ordering::Acquire);
         p.route.writer.clear();
         p.route.clock.eof.store(false, Ordering::Release);
         p.scratch.clear();
         p.pending.clear();
         p.at = 0;
-        p.produced = played;
-        p.before = played;
+        p.produced = scheduled_media;
+        p.before = scheduled_media;
         p.offset = at;
-        p.epoch = played;
+        p.epoch = scheduled_media;
         p.eof = false;
         p.started = false;
         p.refilling = true;
@@ -557,7 +569,22 @@ impl Player {
         };
         Ok(())
     }
+    fn clear_track_view(&mut self) {
+        let mut next = View::default();
+        if self.usb_paused {
+            next.last_usb_fault = self.view.last_usb_fault.take();
+            next.usb_diagnostics = self.view.usb_diagnostics.take();
+        }
+        self.view = next;
+    }
     fn action(&mut self, cmd: Action) -> Result<(), E> {
+        if self
+            .pipe
+            .as_ref()
+            .is_some_and(|p| p.route.kind == ActiveSink::UsbUac && p.route.faulted())
+        {
+            self.park_usb_fault("USB transport stopped".into())?;
+        }
         match cmd {
             Action::Load(src, ms, go) => {
                 self.loads = self.loads.saturating_add(1);
@@ -565,8 +592,15 @@ impl Player {
                 self.view.track_sequence = 0;
                 self.last_reopen = None;
                 let t = Track::new(src, ms)?;
-                self.view = View::default();
+                self.clear_track_view();
                 self.rebuild(t, ms, go && !self.usb_paused)
+            }
+            Action::ResumeAfterFocus => {
+                if self.usb_paused {
+                    Ok(())
+                } else {
+                    self.action(Action::Control(EngineCommand::Play))
+                }
             }
             Action::Queue(src) => self.queue(Some(src)),
             Action::ClearNext => {
@@ -621,7 +655,9 @@ impl Player {
                     self.next = None;
                     self.parked = None;
                     self.wanted = false;
-                    self.view = View::default();
+                    // Stop is also the Android bridge's internal pre-load command.
+                    // It is not consent to clear a USB disconnect hold.
+                    self.clear_track_view();
                     Ok(())
                 }
                 EngineCommand::Seek { position_ms } => self.reposition(Some(position_ms)),
@@ -913,17 +949,27 @@ mod usb_safety_tests {
             assert!(v.snapshot.active_sink.is_none());
             assert!(v.last_usb_fault.unwrap().contains("detached"));
             assert!(p.parked.is_some() && !p.wanted);
+            p.action(Action::Control(EngineCommand::Stop)).unwrap();
             p.action(Action::Load(Source::Path(wav.0.clone()), 80, true))
                 .unwrap();
-            assert_eq!(p.current().snapshot.state, EngineState::Paused);
+            let v = p.current();
+            assert_eq!(v.snapshot.state, EngineState::Paused);
+            assert!(v.last_usb_fault.unwrap().contains("detached"));
             // An explicit switch still needs explicit Play.
             p.action(Action::Control(EngineCommand::SetOutputMode {
                 mode: OutputMode::Oboe,
             }))
             .unwrap();
             assert!(!p.wanted);
+            p.action(Action::ResumeAfterFocus).unwrap();
+            assert!(p.current().usb_paused);
+            assert!(p.pipe.is_none() && !p.wanted);
+            // Explicit Play can arrive before Android resolves a new track fd.
+            p.action(Action::Control(EngineCommand::Stop)).unwrap();
             p.action(Action::Control(EngineCommand::Play)).unwrap();
             assert!(!p.current().usb_paused);
+            p.action(Action::Load(Source::Path(wav.0.clone()), 80, true))
+                .unwrap();
             assert!(p.pipe.is_some() && p.wanted);
         }
     }

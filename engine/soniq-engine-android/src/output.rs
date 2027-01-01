@@ -266,22 +266,28 @@ impl Route {
             _ => None,
         }
     }
-    pub fn fade_down(&self) {
+    /// Returns true only after a callback acknowledges this pause.
+    pub fn fade_down(&self) -> bool {
         let s = &self.clock;
         let active = s.wanted.swap(false, Ordering::AcqRel);
-        if !active {
-            return;
-        }
+        // A stale quiet flag is not an acknowledgement: the callback may
+        // have begun rendering since the last paused invocation.
+        let epoch = if active {
+            s.pause_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            s.pause_epoch.load(Ordering::Acquire)
+        };
         // On USB the fade can already be in a submitted URB but not yet
         // delivered to the DAC. Allow the last media frames to complete before
         // releasing the interface; bound the wait for stalled devices.
         let until = std::time::Instant::now() + std::time::Duration::from_millis(85);
-        while (!s.quiet.load(Ordering::Acquire)
+        while (s.paused_epoch.load(Ordering::Acquire) != epoch
             || self.completed_media_frames() < s.rendered.load(Ordering::Acquire))
             && std::time::Instant::now() < until
             && !self.faulted()
         {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        s.paused_epoch.load(Ordering::Acquire) == epoch
     }
 }

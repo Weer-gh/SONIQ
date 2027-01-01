@@ -240,3 +240,30 @@ fn sink_volume_works_on_already_buffered_audio_without_seek_or_spike() {
     assert_eq!(clock.rendered.load(Ordering::Acquire), 256);
     assert_eq!(w.generation(), 0);
 }
+
+#[test]
+fn new_timeline_waits_for_current_pause_acknowledgement() {
+    let (mut w, r) = ring_buffer::pcm_ring(1024).unwrap();
+    let clock = Arc::new(render::Clock::default());
+    clock.rate.store(8000, Ordering::Relaxed);
+    let mut cb = render::Render::new(r, clock.clone(), 1);
+    w.write(&[0.5; 512]);
+    clock.wanted.store(true, Ordering::Release);
+    cb.fill(&mut [0.; 128]);
+    clock.wanted.store(false, Ordering::Release);
+    clock.pause_epoch.fetch_add(1, Ordering::AcqRel);
+    // The old acknowledgement cannot authorize a seek; nor can a partial fade.
+    assert_eq!(clock.paused_epoch.load(Ordering::Acquire), 0);
+    cb.fill(&mut [0.; 32]);
+    assert_eq!(clock.paused_epoch.load(Ordering::Acquire), 0);
+    cb.fill(&mut [0.; 128]);
+    assert_eq!(clock.paused_epoch.load(Ordering::Acquire), 1);
+    let anchor = clock.rendered.load(Ordering::Acquire);
+    w.clear();
+    w.write(&[0.25; 256]);
+    cb.fill(&mut [0.; 128]);
+    assert_eq!(clock.rendered.load(Ordering::Acquire), anchor);
+    clock.wanted.store(true, Ordering::Release);
+    cb.fill(&mut [0.; 128]);
+    assert_eq!(clock.rendered.load(Ordering::Acquire), anchor + 128);
+}

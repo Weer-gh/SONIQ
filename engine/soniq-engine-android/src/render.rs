@@ -9,7 +9,8 @@ use std::sync::{
 #[derive(Default)]
 pub(crate) struct Clock {
     pub wanted: AtomicBool,
-    pub quiet: AtomicBool,
+    pub pause_epoch: AtomicU64,
+    pub paused_epoch: AtomicU64,
     pub fading: AtomicBool,
     pub eof: AtomicBool,
     pub disconnected: AtomicBool,
@@ -29,7 +30,6 @@ pub(crate) struct Render {
 }
 impl Render {
     pub fn new(reader: Consumer, shared: Arc<Clock>, channels: usize) -> Self {
-        shared.quiet.store(true, Release);
         shared.volume_bits.store(1f32.to_bits(), Release);
         Self {
             reader,
@@ -42,6 +42,9 @@ impl Render {
         }
     }
     pub fn fill(&mut self, out: &mut [f32]) -> usize {
+        // Read the pause epoch before wanted. Seeing a new epoch guarantees
+        // the worker's store of wanted=false is visible to this callback.
+        let pause_epoch = self.shared.pause_epoch.load(Acquire);
         let want = self.shared.wanted.load(Acquire);
         let channels = self.channels;
         let rate = self.shared.rate.load(Relaxed).max(1000);
@@ -103,7 +106,9 @@ impl Render {
             (self.gain > 0. && self.gain < 1.) || self.ramp_left != 0,
             Release,
         );
-        self.shared.quiet.store(!want && self.gain <= 0., Release);
+        if !want && self.gain <= 0. {
+            self.shared.paused_epoch.store(pause_epoch, Release);
+        }
         got / channels
     }
 }
