@@ -30,7 +30,7 @@ private fun modeName(mode: EngineMode) = when (mode) {
     EngineMode.Oboe -> localized("System audio · Oboe","Системный звук · Oboe")
     EngineMode.UsbDirect -> "USB Direct"
 }
-internal fun engineReason(key: String) = when (key) {
+internal fun engineReason(key: String): String = when (key) {
     "Active" -> localized("Active","Активен")
     "NoSource" -> localized("No track loaded","Нет источника")
     "SampleRateMismatch" -> localized("Sample rates differ","Частоты не совпадают")
