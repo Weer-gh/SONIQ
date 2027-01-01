@@ -54,6 +54,11 @@ class EngineQueueTest {
         assertFalse(NativeNotice(NoticeKind.Control,"DSP update rejected",3)
             .recovered(4,true,true,"Playing",EngineMode.Oboe,"OboeShared",true))
     }
+    @Test fun successfulControlSubmissionClearsOnlyItsOwnTransientError() {
+        val strict=NativeNotice(NoticeKind.Control,"Control queue is busy",1,"SetBitPerfect")
+        assertFalse(strict.acknowledgedControl("SetVolume")); assertTrue(strict.acknowledgedControl("SetBitPerfect"))
+        assertFalse(NativeNotice(NoticeKind.UsbAccess,"UsbPermissionMissing",1).acknowledgedControl("SetBitPerfect"))
+    }
     @Test fun physicalVolumeButtonsMoveByTwoDbAndNeverJumpFromMute() {
         val gain=.010f
         assertEquals(2f,VolumeScale.db(VolumeScale.adjust(gain,1))-VolumeScale.db(gain),.0001f)

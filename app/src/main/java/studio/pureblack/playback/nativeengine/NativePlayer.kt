@@ -43,7 +43,9 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
     private var confirmedLoads = -1L
     private var error: PlaybackException? = null
     private var issue: NativeNotice? = null
-    private fun reportIssue(kind: NoticeKind, message: String) { issue=NativeNotice(kind,message,generation) }
+    private fun reportIssue(kind: NoticeKind, message: String, operation: String? = null) {
+        issue=NativeNotice(kind,message,generation,operation)
+    }
     private fun resolveIssue(kind: NoticeKind) { if (issue?.kind==kind) issue=null }
     private var lastOptions: EngineOptions? = null
     private var usb: UsbHostController? = null
@@ -100,6 +102,14 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
 
     private fun command(type: String, data: JSONObject = JSONObject()): String? =
         NativeBindings.nCommand(handle,data.put("type",type).toString())
+    private fun sendControl(type: String, data: JSONObject): Boolean {
+        val err=command(type,data)
+        if (err!=null) reportIssue(NoticeKind.Control,err,type)
+        else if (issue?.acknowledgedControl(type)==true) issue=null
+        // Only a rejected submission of this same operation has resolved. The
+        // worker still reports any asynchronous hardware/control failures itself.
+        return err==null
+    }
     private fun sendLevel(o: EngineOptions): Boolean {
         // Defense in depth: System unity must never reach an owned USB fd (including Auto
         // where the next track can reopen it without any new Kotlin mode notification).
@@ -107,21 +117,11 @@ internal class NativePlayer(private val ctx: Context, private val prefs: EngineS
             o.volumeMode==LevelMode.SystemPassthrough
         val mode=if (guardUsb) LevelMode.Software else o.volumeMode
         val gain=if (guardUsb) minOf(o.volume,VolumeScale.NEW_USB_GAIN) else o.volume
-        val err = command("SetVolume",JSONObject().put("mode",mode.name).put("value_linear",gain.toDouble()))
-        if (err != null) reportIssue(NoticeKind.Control,err)
-        return err==null
+        return sendControl("SetVolume",JSONObject().put("mode",mode.name).put("value_linear",gain.toDouble()))
     }
 
-    private fun sendDsp(o: EngineOptions): Boolean {
-        val err=command("SetDspConfig",JSONObject().put("config",o.dsp.json()))
-        if (err!=null) reportIssue(NoticeKind.Control,err)
-        return err==null
-    }
-    private fun sendStrict(enabled: Boolean): Boolean {
-        val err=command("SetBitPerfect",JSONObject().put("enabled",enabled))
-        if (err!=null) reportIssue(NoticeKind.Control,err)
-        return err==null
-    }
+    private fun sendDsp(o: EngineOptions) = sendControl("SetDspConfig",JSONObject().put("config",o.dsp.json()))
+    private fun sendStrict(enabled: Boolean) = sendControl("SetBitPerfect",JSONObject().put("enabled",enabled))
 
     fun configure(options: EngineOptions) {
         // Profile activation publishes a new options value while this method is on the stack.
