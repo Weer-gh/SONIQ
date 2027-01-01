@@ -4,6 +4,7 @@ mod descriptor;
 mod pcm;
 #[cfg(target_os = "android")]
 mod transport;
+mod volume;
 pub use descriptor::UsbFormat;
 #[cfg(target_os = "android")]
 pub use transport::{UsbDevice, UsbStream};

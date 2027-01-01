@@ -1,4 +1,7 @@
-use super::UsbError;
+use super::{
+    volume::{self, Access},
+    UsbError,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +73,7 @@ pub struct Alt {
     pub clock_writable: bool,
     pub clock_valid_readable: bool,
     pub feature: Option<u8>,
+    pub(super) volume_controls: Vec<Access>,
     pub rates: Vec<Range>,
 }
 #[derive(Clone, Debug)]
@@ -137,6 +141,46 @@ pub(super) fn fits(a: &Alt, rate: u32, high_speed: bool) -> bool {
 pub fn interval_us(interval: u8, high_speed: bool) -> u32 {
     (if high_speed { 125 } else { 1000 }) << (interval.clamp(1, 16) - 1)
 }
+struct Feature {
+    id: u8,
+    source: u8,
+    volume: Vec<Access>,
+}
+fn feature(d: &[u8], v2: bool) -> Option<Feature> {
+    let (start, width) = if v2 {
+        (5, 4)
+    } else {
+        (6, usize::from(*d.get(5)?))
+    };
+    if width == 0 || d.len() <= start + 1 || (d.len() - start - 1) % width != 0 {
+        return None;
+    }
+    let volume: Vec<_> = d[start..d.len() - 1]
+        .chunks_exact(width)
+        .map(|f| {
+            if v2 {
+                match (f[0] >> 2) & 3 {
+                    0 => Access::Absent,
+                    1 => Access::ReadOnly,
+                    3 => Access::ReadWrite,
+                    _ => Access::Reserved,
+                }
+            } else if f[0] & 2 != 0 {
+                Access::ReadWrite
+            } else {
+                Access::Absent
+            }
+        })
+        .collect();
+    if volume.len() > 33 {
+        return None;
+    }
+    Some(Feature {
+        id: *d.get(3)?,
+        source: *d.get(4)?,
+        volume,
+    })
+}
 #[derive(Default)]
 struct Ac {
     id: u8,
@@ -144,7 +188,7 @@ struct Ac {
     streams: Vec<u8>,
     inputs: BTreeMap<u8, u8>,
     clocks: BTreeMap<u8, u8>,
-    features: Vec<(u8, u8)>,
+    features: Vec<Feature>,
     outputs: Vec<u8>,
 }
 #[derive(Default)]
@@ -230,12 +274,11 @@ pub fn parse(config: &[u8]) -> Result<Vec<Alt>, UsbError> {
                         g.inputs.insert(d[3], d[7]);
                     }
                     (3, _) if n >= 9 && d[4..6] != [1, 1] => g.outputs.push(d[7]),
-                    (6, false)
-                        if n >= 8 && d[5] >= 1 && n >= 7 + usize::from(d[5]) && d[6] & 2 != 0 =>
-                    {
-                        g.features.push((d[3], d[4]))
+                    (6, _) => {
+                        if let Some(unit) = feature(d, g.v2) {
+                            g.features.push(unit)
+                        }
                     }
-                    (6, true) if n >= 10 && d[5] & 12 == 12 => g.features.push((d[3], d[4])),
                     (10, true) if n >= 8 => {
                         g.clocks.insert(d[3], d[5]);
                     }
@@ -372,11 +415,17 @@ pub fn parse(config: &[u8]) -> Result<Vec<Alt>, UsbError> {
         if s.v2 && !matches!(controls & 3, 1 | 3) {
             continue;
         }
-        let feature = g
+        // Only a unique, direct streaming-terminal -> Feature Unit -> output
+        // terminal path can prove the advertised controls affect this stream.
+        let mut units = g
             .features
             .iter()
-            .find(|(id, src)| *src == s.term && g.outputs.contains(id))
-            .map(|(id, _)| *id);
+            .filter(|f| f.source == s.term && g.outputs.contains(&f.id));
+        let unit = units.next().filter(|_| units.next().is_none());
+        let feature = unit
+            .filter(|f| volume::capability(&f.volume, s.ch).is_some())
+            .map(|f| f.id);
+        let volume_controls = unit.map(|f| f.volume.clone()).unwrap_or_default();
         let mut rates = s.rates;
         rates.retain(|r| r.valid());
         alts.push(Alt {
@@ -394,6 +443,7 @@ pub fn parse(config: &[u8]) -> Result<Vec<Alt>, UsbError> {
             clock_writable: writable,
             clock_valid_readable: controls & 4 != 0,
             feature,
+            volume_controls,
             rates,
         });
     }

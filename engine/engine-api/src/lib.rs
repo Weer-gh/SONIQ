@@ -191,6 +191,9 @@ pub enum EngineCommand {
     SetDspConfig {
         config: DspConfig,
     },
+    SetBitPerfect {
+        enabled: bool,
+    },
     SetVolume {
         mode: VolumeMode,
         value_linear: f32,
@@ -252,6 +255,9 @@ pub enum BitPerfectReason {
     NoSource,
     StreamTransition,
     SoftwareVolume,
+    NotRequested,
+    HardwareVolumeUnverified,
+    SafetyGainRequired,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "reason")]

@@ -5,6 +5,7 @@
 use super::{
     descriptor::{self, Alt, Range, UsbFormat},
     pcm::{self, PacketClock},
+    volume::{self, Capability, Control},
     UsbError,
 };
 use crate::usb_stats::{packets_per_urb, UsbDiagnostics, DATA_URBS};
@@ -372,12 +373,24 @@ impl UsbDevice {
             }
         }
         let h = Arc::new(self.h);
-        let volume = volume_info(&h, &alt).ok();
-        let initial = volume
-            .as_ref()
-            .and_then(|v| v.read(&h).ok())
-            .map(i32::from)
-            .unwrap_or(i32::MIN);
+        let (volume, initial, discovery_note) = match volume_info(&h, &alt) {
+            Ok(v) => {
+                let observed = volume::observed(&mut v.io(&h), &v.controls, v.mode);
+                let (db, note) = match observed {
+                    Ok(db) => ((db * 256.) as i32, None),
+                    Err(e) => (
+                        i32::MIN,
+                        Some(format!("Initial DAC volume readback unavailable: {e}")),
+                    ),
+                };
+                (Some(v), db, note)
+            }
+            Err(e) => (
+                None,
+                i32::MIN,
+                Some(format!("Standard hardware volume unavailable: {e}")),
+            ),
+        };
         let stopping = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(OnceLock::new());
         let stats = Arc::new(Counters::default());
@@ -431,6 +444,14 @@ impl UsbDevice {
             rates,
             volume,
             db: AtomicI32::new(initial),
+            verified_linear: None,
+            digital_safety_scale: if initial == i32::MIN {
+                1.0
+            } else {
+                digital_scale(initial as f32 / 256.)
+            },
+            volume_note: discovery_note.clone(),
+            discovery_note,
             stopping,
             fault,
             info,
@@ -469,61 +490,138 @@ fn get_clock_rates(h: &Handle, ix: u16, writable: bool) -> Result<Vec<Range>> {
 struct Volume {
     ix: u16,
     v2: bool,
-    ranges: Vec<(i16, i16, i16)>,
+    mode: Capability,
+    controls: Vec<Control>,
 }
-impl Volume {
-    fn read(&self, h: &Handle) -> Result<i16> {
+struct FeatureIo<'a> {
+    h: &'a Handle,
+    ix: u16,
+    v2: bool,
+    attempted_write: bool,
+}
+impl volume::Io for FeatureIo<'_> {
+    fn read(&mut self, channel: u8) -> Result<i16> {
         let mut b = [0; 2];
-        h.exact(
+        self.h.exact(
             0xa1,
             if self.v2 { 1 } else { 0x81 },
-            0x0200,
+            0x0200 | u16::from(channel),
             self.ix,
             &mut b,
         )?;
         Ok(i16::from_le_bytes(b))
     }
+    fn write(&mut self, channel: u8, value: i16) -> Result<()> {
+        self.attempted_write = true;
+        self.h.exact(
+            0x21,
+            1,
+            0x0200 | u16::from(channel),
+            self.ix,
+            &mut value.to_le_bytes(),
+        )
+    }
 }
-fn volume_info(h: &Handle, a: &Alt) -> Result<Volume> {
-    let id = a.feature.ok_or(UsbError::InvalidVolume)?;
-    let ix = (u16::from(id) << 8) | u16::from(a.ac);
-    let mut v = Volume {
-        ix,
-        v2: a.v2,
-        ranges: vec![],
-    };
-    if a.v2 {
+impl Volume {
+    fn io<'a>(&self, h: &'a Handle) -> FeatureIo<'a> {
+        FeatureIo {
+            h,
+            ix: self.ix,
+            v2: self.v2,
+            attempted_write: false,
+        }
+    }
+}
+fn read_volume_ranges(h: &Handle, ix: u16, channel: u8, v2: bool) -> Result<Vec<volume::Range>> {
+    let val = 0x0200 | u16::from(channel);
+    let mut ranges = Vec::new();
+    if v2 {
+        let parse = |buf: &[u8]| -> Result<Vec<volume::Range>> {
+            if buf.len() < 2 {
+                return Err(UsbError::InvalidVolume);
+            }
+            let n = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
+            if !(1..=64).contains(&n) || buf.len() < 2 + 6 * n {
+                return Err(UsbError::InvalidVolume);
+            }
+            Ok(buf[2..2 + 6 * n]
+                .chunks_exact(6)
+                .map(|p| volume::Range {
+                    lo: i16::from_le_bytes([p[0], p[1]]),
+                    hi: i16::from_le_bytes([p[2], p[3]]),
+                    step: i16::from_le_bytes([p[4], p[5]]),
+                })
+                .collect())
+        };
+        // Standard header-length GET_RANGE; some firmware only accepts a
+        // complete RANGE payload, so retry one bounded complete read.
         let mut count = [0; 2];
-        h.exact(0xa1, 2, 0x0200, ix, &mut count)?;
-        let n = usize::from(u16::from_le_bytes(count));
-        if n == 0 || n > 64 {
-            return Err(UsbError::InvalidVolume);
-        }
-        let mut buf = vec![0; 2 + 6 * n];
-        h.exact(0xa1, 2, 0x0200, ix, &mut buf)?;
-        if buf[..2] != count {
-            return Err(UsbError::InvalidVolume);
-        }
-        for q in buf[2..].chunks_exact(6) {
-            v.ranges.push((
-                i16::from_le_bytes([q[0], q[1]]),
-                i16::from_le_bytes([q[2], q[3]]),
-                i16::from_le_bytes([q[4], q[5]]),
-            ));
-        }
+        let first = h.exact(0xa1, 2, val, ix, &mut count).and_then(|_| {
+            let n = usize::from(u16::from_le_bytes(count));
+            if !(1..=64).contains(&n) {
+                return Err(UsbError::InvalidVolume);
+            }
+            let mut buf = vec![0; 2 + 6 * n];
+            h.exact(0xa1, 2, val, ix, &mut buf)?;
+            if buf[..2] != count {
+                return Err(UsbError::InvalidVolume);
+            }
+            parse(&buf)
+        });
+        ranges = match first {
+            Ok(ranges) => ranges,
+            Err(_) => {
+                let mut buf = [0; 2 + 6 * 64];
+                let len = h.control(0xa1, 2, val, ix, &mut buf)?;
+                parse(buf.get(..len).ok_or(UsbError::InvalidVolume)?)?
+            }
+        };
     } else {
         let get = |req| {
             let mut b = [0; 2];
-            h.exact(0xa1, req, 0x0200, ix, &mut b)?;
+            h.exact(0xa1, req, val, ix, &mut b)?;
             Ok::<_, UsbError>(i16::from_le_bytes(b))
         };
-        v.ranges.push((get(0x82)?, get(0x83)?, get(0x84)?));
+        ranges.push(volume::Range {
+            lo: get(0x82)?,
+            hi: get(0x83)?,
+            step: get(0x84)?,
+        });
     }
-    v.ranges.retain(|(lo, hi, step)| lo <= hi && *step >= 0);
-    if v.ranges.is_empty() {
+    ranges.retain(|r| r.valid());
+    if ranges.is_empty() {
         return Err(UsbError::InvalidVolume);
     }
-    Ok(v)
+    Ok(ranges)
+}
+fn volume_info(h: &Handle, a: &Alt) -> Result<Volume> {
+    let mode = volume::capability(&a.volume_controls, a.channels).ok_or(
+        UsbError::InvalidVolume.at("no advertised writable master or all-channel Feature Unit"),
+    )?;
+    let id = a
+        .feature
+        .ok_or(UsbError::InvalidVolume.at("no unique playback Feature Unit path"))?;
+    let ix = (u16::from(id) << 8) | u16::from(a.ac);
+    let mut controls = Vec::new();
+    for (i, &access) in a.volume_controls.iter().enumerate() {
+        let writable = match mode {
+            Capability::Master => i == 0,
+            Capability::Channels => i != 0,
+        };
+        let ranges = if writable {
+            read_volume_ranges(h, ix, i as u8, a.v2)
+                .map_err(|e| e.at("Feature Unit volume range query"))?
+        } else {
+            vec![]
+        };
+        controls.push(Control { access, ranges });
+    }
+    Ok(Volume {
+        ix,
+        v2: a.v2,
+        mode,
+        controls,
+    })
 }
 #[derive(Default)]
 struct Counters {
@@ -545,6 +643,10 @@ pub struct UsbStream {
     rates: Vec<u32>,
     volume: Option<Volume>,
     db: AtomicI32,
+    verified_linear: Option<f32>,
+    digital_safety_scale: f32,
+    discovery_note: Option<String>,
+    volume_note: Option<String>,
     stopping: Arc<AtomicBool>,
     fault: Arc<OnceLock<UsbError>>,
     info: UsbDiagnostics,
@@ -591,38 +693,114 @@ impl UsbStream {
         let q = self.db.load(Ordering::Relaxed);
         (q != i32::MIN).then_some(q as f32 / 256.)
     }
-    pub fn set_volume_linear(&self, linear: f32) -> Result<f32> {
-        // 0 must be a true silence; never map mute to the lowest non-mute hardware step.
-        if !linear.is_finite() || !(0.0..=1.).contains(&linear) || linear == 0. {
-            return Err(UsbError::InvalidVolume);
+    pub fn volume_capability(&self) -> &'static str {
+        self.volume
+            .as_ref()
+            .map(|v| v.mode.label())
+            .unwrap_or("Unavailable")
+    }
+    pub fn hardware_verified(&self) -> bool {
+        self.verified_linear.is_some()
+    }
+    pub fn volume_note(&self) -> Option<String> {
+        self.volume_note.clone()
+    }
+    pub fn invalidate_volume_verification(&mut self) {
+        self.verified_linear = None;
+        // If a hardware write left unknown gain, retain the mute and its
+        // explanation until fresh measurement or explicit reconnection.
+        if self.digital_safety_scale == 1. {
+            self.volume_note = self.discovery_note.clone();
         }
-        let v = self.volume.as_ref().ok_or(UsbError::InvalidVolume)?;
-        let target = (20. * linear.log10() * 256.)
-            .floor()
-            .max(f32::from(i16::MIN) + 1.) as i32;
-        // Never round up or amplify above the requested attenuation.
-        let q = v
-            .ranges
-            .iter()
-            .filter_map(|&(lo, hi, st)| {
-                let lo = i32::from(lo);
-                let hi = i32::from(hi);
-                let step = i32::from(st).max(1);
-                if target < lo {
-                    return None;
+    }
+    pub fn digital_safety_scale(&self) -> f32 {
+        self.digital_safety_scale
+    }
+    fn report_volume_result(
+        &mut self,
+        result: Result<f32>,
+        linear: f32,
+        may_have_changed: bool,
+        fresh: Option<f32>,
+    ) -> Result<f32> {
+        match result {
+            Ok(db) => {
+                self.db.store((db * 256.) as i32, Ordering::Relaxed);
+                self.digital_safety_scale = digital_scale(db);
+                self.verified_linear = Some(linear);
+                self.volume_note = None;
+                Ok(db)
+            }
+            Err(e) => {
+                self.verified_linear = None;
+                if let Some(db) = fresh {
+                    self.db.store((db * 256.) as i32, Ordering::Relaxed);
+                    self.digital_safety_scale = digital_scale(db);
+                    self.volume_note =
+                        Some(format!("{e}; DAC readback {db:.1} dB, digital fallback"));
+                } else if may_have_changed {
+                    // A partial SET_CUR or changed/failed readback after unity
+                    // PCM could leave an unknown analogue gain. Mute instead of
+                    // assuming a safe hardware state.
+                    self.db.store(i32::MIN, Ordering::Relaxed);
+                    self.digital_safety_scale = 0.;
+                    self.volume_note = Some(format!("{e}; DAC gain unknown, output muted"));
+                } else {
+                    self.volume_note = Some(e.to_string());
+                }
+                Err(e)
+            }
+        }
+    }
+    pub fn set_volume_linear(&mut self, linear: f32) -> Result<f32> {
+        let was_verified = self.verified_linear.take().is_some();
+        let (result, wrote, fresh) = match &self.volume {
+            Some(v) => {
+                let mut io = v.io(&self.h);
+                let result = volume::set_verified(&mut io, &v.controls, v.mode, linear);
+                let wrote = io.attempted_write;
+                let fresh = if result.is_err() {
+                    volume::observed(&mut io, &v.controls, v.mode).ok()
+                } else {
+                    None
                 };
-                Some((lo + (target.min(hi) - lo) / step * step) as i16)
-            })
-            .max()
-            .ok_or(UsbError::InvalidVolume)?;
-        self.h.exact(0x21, 1, 0x0200, v.ix, &mut q.to_le_bytes())?;
-        let actual = v.read(&self.h)?;
-        self.db.store(i32::from(actual), Ordering::Relaxed);
-        // Do not silently release software attenuation when the device ignored SET_CUR.
-        if i32::from(actual) > target {
-            return Err(UsbError::InvalidVolume);
+                (result, wrote, fresh)
+            }
+            None => (
+                Err(UsbError::InvalidVolume.at("standard hardware volume unavailable")),
+                false,
+                None,
+            ),
+        };
+        let result = self.report_volume_result(result, linear, wrote || was_verified, fresh);
+        if self.volume.is_none() {
+            self.volume_note = self.discovery_note.clone();
         }
-        Ok(f32::from(actual) / 256.)
+        result
+    }
+    pub fn verify_volume(&mut self) -> Result<f32> {
+        let target = self.verified_linear.ok_or(UsbError::InvalidVolume)?;
+        let (result, fresh) = match &self.volume {
+            Some(v) => {
+                let mut io = v.io(&self.h);
+                let result = volume::verify(&mut io, &v.controls, v.mode, target);
+                let fresh = if result.is_err() {
+                    volume::observed(&mut io, &v.controls, v.mode).ok()
+                } else {
+                    None
+                };
+                (result, fresh)
+            }
+            None => (Err(UsbError::InvalidVolume), None),
+        };
+        self.report_volume_result(result, target, true, fresh)
+    }
+}
+fn digital_scale(db: f32) -> f32 {
+    if db.is_finite() {
+        10_f32.powf(-db.max(0.) / 20.)
+    } else {
+        0.
     }
 }
 impl Drop for UsbStream {

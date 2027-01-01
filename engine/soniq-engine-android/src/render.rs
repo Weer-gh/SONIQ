@@ -15,6 +15,8 @@ pub(crate) struct Clock {
     pub eof: AtomicBool,
     pub disconnected: AtomicBool,
     pub rendered: AtomicU64,
+    pub modified_until: AtomicU64,
+    pub force_attenuate: AtomicBool,
     pub shortages: AtomicU64,
     pub rate: AtomicU32,
     pub volume_bits: AtomicU32,
@@ -60,13 +62,20 @@ impl Render {
             self.reader.read(&mut out[..n])
         };
         out[got..].fill(0.);
-        if want && got < n && !self.shared.eof.load(Acquire) {
+        let shortage = want && got < n && !self.shared.eof.load(Acquire);
+        if shortage {
             self.shared.shortages.fetch_add(1, Relaxed);
         }
         // Apply the control at the sink, after the decode-ahead ring. Adjusting
         // volume must not seek, discard audio or wait for seconds of queued PCM.
+        let force_attenuate = self.shared.force_attenuate.swap(false, AcqRel);
         let target = f32::from_bits(self.shared.volume_bits.load(Acquire));
-        if self.gain == 0. {
+        if force_attenuate && target < self.level {
+            // A hardware readback failed while playing. Do not retain unity
+            // for a normal ramp when we need fail-safe digital attenuation.
+            self.level = target;
+            self.ramp_left = 0;
+        } else if self.gain == 0. {
             // First audible sample starts at the selected gain, never ramps from unity.
             self.level = target;
             self.ramp_left = 0;
@@ -74,11 +83,11 @@ impl Render {
             self.ramp_left = (rate / 200).max(1); // 5ms, independent of packet size
         }
         self.target_level = target;
-        if (want && self.gain < 1.)
+        let adjusted = (want && self.gain < 1.)
             || (!want && self.gain > 0.)
             || self.level != 1.
-            || self.ramp_left != 0
-        {
+            || self.ramp_left != 0;
+        if adjusted {
             for frame in out[..n].chunks_mut(channels) {
                 self.gain = if want {
                     (self.gain + step).min(1.)
@@ -98,10 +107,17 @@ impl Render {
                 }
             }
         }
+        // Mark the last potentially modified media frame before publishing
+        // rendered progress. USB may still have the altered callback in flight
+        // even after an attack/ramp completed in the producer callback itself.
+        let frames = (got / channels) as u64;
+        if (adjusted && frames != 0) || shortage {
+            self.shared
+                .modified_until
+                .store(self.shared.rendered.load(Relaxed) + frames, Release);
+        }
         // Never advance media time for inserted silence, whether paused or starved.
-        self.shared
-            .rendered
-            .fetch_add((got / channels) as u64, Release);
+        self.shared.rendered.fetch_add(frames, Release);
         self.shared.fading.store(
             (self.gain > 0. && self.gain < 1.) || self.ramp_left != 0,
             Release,

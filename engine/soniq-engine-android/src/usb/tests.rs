@@ -305,3 +305,57 @@ fn cached_configuration_must_match_active_value_and_be_complete() {
     assert!(descriptor::cached_configuration(&raw, 2).is_none());
     assert!(descriptor::interface_inventory(&two).contains("class=01/02/20"));
 }
+
+#[test]
+fn feature_unit_supports_full_per_channel_and_rejects_reserved_access() {
+    use super::volume::{capability, Capability::*};
+    let mut u1 = basic(true);
+    let i = u1.windows(3).position(|w| w == [10, 36, 6]).unwrap();
+    u1[i + 6] = 0;
+    u1[i + 7] = 3;
+    u1[i + 8] = 3;
+    let alts = descriptor::parse(&u1).unwrap();
+    assert_eq!(capability(&alts[0].volume_controls, 2), Some(Channels));
+    let mut u2 = uac2();
+    let i = u2.windows(3).position(|w| w == [18, 36, 6]).unwrap();
+    u2[i + 5] = 0;
+    u2[i + 9] = 12;
+    u2[i + 13] = 12;
+    let alts = descriptor::parse(&u2).unwrap();
+    assert_eq!(capability(&alts[0].volume_controls, 2), Some(Channels));
+    u2[i + 5] = 12;
+    u2[i + 9] = 4;
+    let alts = descriptor::parse(&u2).unwrap();
+    assert_eq!(capability(&alts[0].volume_controls, 2), Some(Master));
+    u2[i + 9] = 8; // reserved UAC2 volume access is not treated as writable/absent
+    let alts = descriptor::parse(&u2).unwrap();
+    assert_eq!(capability(&alts[0].volume_controls, 2), None);
+}
+#[test]
+fn signed_integer_pcm16_and_pcm24_roundtrip_exactly_including_extrema() {
+    let source: Vec<_> = (-32768_i32..=32767).collect();
+    let samples: Vec<_> = source.iter().map(|x| *x as f32 / 32768.).collect();
+    let mut out = vec![0; samples.len() * 2];
+    assert!(pack(&samples, &mut out, 16, 2));
+    for (x, bytes) in source.iter().zip(out.chunks_exact(2)) {
+        assert_eq!(i16::from_le_bytes(bytes.try_into().unwrap()) as i32, *x);
+    }
+    let mut source = vec![-8388608_i32, -8388607, -1, 0, 1, 8388606, 8388607];
+    let mut entropy = 123_u32;
+    for _ in 0..4096 {
+        entropy = entropy.wrapping_mul(1664525).wrapping_add(1013904223);
+        source.push((entropy as i32) >> 8);
+    }
+    let samples: Vec<_> = source.iter().map(|x| *x as f32 / 8388608.).collect();
+    for slot in [3, 4] {
+        let mut out = vec![0; samples.len() * slot];
+        assert!(pack(&samples, &mut out, 24, slot as u8));
+        for (x, bytes) in source.iter().zip(out.chunks_exact(slot)) {
+            if slot == 3 {
+                assert_eq!(bytes, &x.to_le_bytes()[..3]);
+            } else {
+                assert_eq!(bytes, &(x << 8).to_le_bytes());
+            }
+        }
+    }
+}

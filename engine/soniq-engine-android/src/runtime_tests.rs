@@ -301,3 +301,48 @@ fn auto_with_failed_attached_dac_does_not_open_local_sink() {
             && v.snapshot.active_sink == Some(engine_api::ActiveSink::OboeAAudio)
     });
 }
+
+#[test]
+fn completed_media_boundary_distinguishes_faded_and_exact_pcm_and_emergency_gain() {
+    let (mut w, r) = ring_buffer::pcm_ring(1024).unwrap();
+    let clock = Arc::new(render::Clock::default());
+    clock.rate.store(8000, Ordering::Relaxed);
+    let mut cb = render::Render::new(r, clock.clone(), 1);
+    w.write(&[0.5; 1024]);
+    clock.wanted.store(true, Ordering::Release);
+    let mut output = [0.; 128];
+    cb.fill(&mut output);
+    let fade_end = clock.modified_until.load(Ordering::Acquire);
+    assert_eq!(fade_end, 128); // acknowledged fade in this callback is still in flight on USB
+    cb.fill(&mut output);
+    assert_eq!(output, [0.5; 128]);
+    assert_eq!(clock.modified_until.load(Ordering::Acquire), fade_end);
+    assert_eq!(clock.rendered.load(Ordering::Acquire), 256);
+    clock
+        .volume_bits
+        .store(0.005f32.to_bits(), Ordering::Release);
+    clock.force_attenuate.store(true, Ordering::Release);
+    cb.fill(&mut output);
+    assert!(output.iter().all(|&x| x <= 0.0025));
+}
+#[test]
+fn explicit_strict_request_on_system_route_never_releases_unity() {
+    let n = Native::new();
+    let wav = Wav::new(24000);
+    submit(n.0, Action::Load(Source::Path(wav.0.clone()), 0, true)).unwrap();
+    n.wait(|v| v.snapshot.state == EngineState::Playing);
+    n.cmd(r#"{"type":"SetBitPerfect","enabled":true}"#);
+    let blocked = n.wait(|v| v.bit_perfect_requested && v.applied_volume_linear.is_some());
+    assert_eq!(
+        blocked.bit_perfect_blocker,
+        Some(engine_api::BitPerfectReason::UnverifiedRoute)
+    );
+    assert!(!blocked.usb_hardware_verified);
+    assert!(blocked.applied_volume_linear.unwrap() <= 0.016);
+    n.cmd(r#"{"type":"SetBitPerfect","enabled":false}"#);
+    n.wait(|v| {
+        !v.bit_perfect_requested
+            && v.bit_perfect_blocker.is_none()
+            && v.applied_volume_linear == Some(1.)
+    });
+}

@@ -245,12 +245,87 @@ impl Route {
             _ => 0,
         }
     }
+    pub fn usb_valid_bits(&self) -> Option<u16> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => Some(u16::from(u.bits())),
+            _ => None,
+        }
+    }
+    pub fn usb_volume_capability(&self) -> Option<&'static str> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => Some(u.volume_capability()),
+            _ => None,
+        }
+    }
+    pub fn hardware_verified(&self) -> bool {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.hardware_verified(),
+            _ => false,
+        }
+    }
+    pub fn safe_software_gain(&self, gain: f32) -> f32 {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => gain * u.digital_safety_scale(),
+            _ => gain,
+        }
+    }
+    pub fn unsafe_hardware_gain(&self) -> bool {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.digital_safety_scale() == 0.,
+            _ => false,
+        }
+    }
+    pub fn hardware_note(&self) -> Option<String> {
+        match &self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u.volume_note(),
+            _ => None,
+        }
+    }
+    pub fn invalidate_hardware_verification(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Sink::Usb(u) = &mut self.sink {
+            u.invalidate_volume_verification();
+        }
+    }
+    pub fn verify_hardware_volume(&mut self) -> Result<f32, E> {
+        match &mut self.sink {
+            #[cfg(target_os = "android")]
+            Sink::Usb(u) => u
+                .verify_volume()
+                .map_err(|e| err(ErrCode::SinkUnavailable, format!("USB volume: {e}"))),
+            _ => Err(err(
+                ErrCode::SinkUnavailable,
+                "Hardware volume not available on output",
+            )),
+        }
+    }
+    pub fn set_software_gain(&self, gain: f32, emergency: bool) {
+        self.clock
+            .volume_bits
+            .store(gain.to_bits(), Ordering::Release);
+        if emergency {
+            self.clock.force_attenuate.store(true, Ordering::Release);
+        }
+    }
+    pub fn can_write_hardware_gain(&self) -> bool {
+        // A callback acknowledgement alone is not sufficient: queued unity
+        // audio must leave the USB transport before the DAC can be changed.
+        self.fade_down()
+            && !self.faulted()
+            && self.completed_media_frames() >= self.clock.rendered.load(Ordering::Acquire)
+    }
     pub fn hardware_volume(&mut self, v: f32) -> Result<f32, E> {
         match &mut self.sink {
             #[cfg(target_os = "android")]
             Sink::Usb(u) => u
                 .set_volume_linear(v)
-                .map_err(|e| err(ErrCode::SinkUnavailable, format!("USB volume: {e:?}"))),
+                .map_err(|e| err(ErrCode::SinkUnavailable, format!("USB volume: {e}"))),
             _ => {
                 let _ = v;
                 Err(err(

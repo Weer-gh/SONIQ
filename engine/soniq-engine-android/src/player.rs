@@ -62,6 +62,11 @@ pub(crate) struct View {
     pub android_device_id: Option<i32>,
     pub volume_fallback: bool,
     pub applied_volume_linear: Option<f32>,
+    pub bit_perfect_requested: bool,
+    pub bit_perfect_blocker: Option<BitPerfectReason>,
+    pub usb_volume_capability: Option<String>,
+    pub usb_hardware_verified: bool,
+    pub usb_hardware_note: Option<String>,
 }
 struct Track {
     source: Source,
@@ -126,6 +131,7 @@ struct Pipeline {
     base_short: u64,
     started: bool,
     applied_volume: f32,
+    hardware_checked: Instant,
 }
 // Keep this guard on the worker, never the sink callback. With rate conversion
 // disabled it is a complete no-op, preserving even the exact f32 bit patterns.
@@ -175,6 +181,7 @@ impl Pipeline {
         quality: Quality,
         vol: VolumeMode,
         gain: f32,
+        strict: bool,
     ) -> Result<Self, E> {
         let mut route = Route::open(&track.fmt, mode, usb)?;
         let mut dsp = Processor::new(
@@ -183,7 +190,8 @@ impl Pipeline {
             cfg,
             track.tags,
         )?;
-        let applied_volume = apply_volume(&mut route, vol, gain);
+        let eligible = strict_source_reason(&track.visible(), &route, cfg).is_none();
+        let applied_volume = apply_volume(&mut route, vol, gain, strict, eligible);
         // A newly opened stream starts at the selected gain (including true mute).
         // The output's attack envelope owns startup, not a simultaneous ramp from unity.
         dsp.reset();
@@ -215,6 +223,7 @@ impl Pipeline {
             base_short: 0,
             started: false,
             applied_volume,
+            hardware_checked: Instant::now(),
         })
     }
     fn written(&self) -> u64 {
@@ -253,6 +262,7 @@ impl Pipeline {
         next: &mut Option<Track>,
         cfg: &DspConfig,
         quality: Quality,
+        strict: bool,
     ) -> Result<bool, E> {
         // Decode in bursts. A large ring tolerates scheduling stalls without spinning
         // the worker for every frame; commands are still handled immediately.
@@ -282,6 +292,7 @@ impl Pipeline {
                 n.fmt.sample_rate == self.track.fmt.sample_rate
                     && n.fmt.channels == self.track.fmt.channels
                     && n.fmt.bit_depth == self.track.fmt.bit_depth
+                    && (!strict || n.precision == self.track.precision)
             });
         if self.eof {
             // A late queue request arrived after the previous resampler had been drained.
@@ -361,25 +372,185 @@ impl Pipeline {
         Ok(true)
     }
 }
-fn apply_volume(route: &mut Route, mode: VolumeMode, gain: f32) -> f32 {
+// Same quiet ceiling as Android's reconnect profile. This is a relative
+// digital gain safety bound, not a claim about the headphone's acoustic SPL.
+const SAFE_USB_GAIN: f32 = 0.016;
+fn strict_format_reason(
+    precision: Precision,
+    source: &SourceFormat,
+    sink: ActiveSink,
+    output: OutputFormat,
+    valid_bits: Option<u16>,
+    cfg: &DspConfig,
+) -> Option<BitPerfectReason> {
+    use BitPerfectReason::*;
+    if sink != ActiveSink::UsbUac {
+        return Some(UnverifiedRoute);
+    }
+    if source.sample_rate != output.sample_rate {
+        return Some(ResamplerActive);
+    }
+    let Precision::LosslessInteger(bits @ (16 | 24)) = precision else {
+        return Some(FormatConverted);
+    };
+    if source.channels != output.channels
+        || source.bit_depth != Some(bits)
+        || valid_bits != Some(bits)
+    {
+        return Some(FormatConverted);
+    }
+    if cfg.peq_enabled
+        || cfg.replay_gain != ReplayGainMode::Off
+        || cfg.preamp_db != 0.
+        || cfg.limiter_enabled
+    {
+        return Some(DspEnabled);
+    }
+    None
+}
+fn strict_source_reason(
+    visible: &Visible,
+    route: &Route,
+    cfg: &DspConfig,
+) -> Option<BitPerfectReason> {
+    strict_format_reason(
+        visible.precision,
+        &visible.fmt,
+        route.kind,
+        route.format,
+        route.usb_valid_bits(),
+        cfg,
+    )
+}
+fn strict_gain_ok(gain: f32) -> bool {
+    gain > 0. && gain <= SAFE_USB_GAIN
+}
+fn fallback_gain(route: &Route, gain: f32) -> f32 {
+    route.safe_software_gain(gain.min(SAFE_USB_GAIN))
+}
+fn apply_volume(
+    route: &mut Route,
+    mode: VolumeMode,
+    gain: f32,
+    strict: bool,
+    eligible: bool,
+) -> f32 {
     route.volume_warning = None;
-    let applied = match mode {
-        VolumeMode::SystemPassthrough => 1.,
-        VolumeMode::Software => gain,
-        VolumeMode::UsbHardware => {
-            if let Err(e) = route.hardware_volume(gain) {
-                route.volume_warning = Some(format!("{e}; using software gain"));
-                gain
-            } else {
-                1.
+    let usb = route.kind == ActiveSink::UsbUac;
+    // Strict request authorizes DAC gain control, but only on the exact PCM
+    // path at a quiet nonzero setting; in every other case remain digital.
+    let hardware = usb
+        && if strict {
+            eligible && strict_gain_ok(gain)
+        } else {
+            mode == VolumeMode::UsbHardware && gain > 0.
+        };
+    let mut emergency = false;
+    let applied = if hardware {
+        let result = if route.usb_volume_capability() != Some("Unavailable")
+            && !route.can_write_hardware_gain()
+        {
+            route.invalidate_hardware_verification();
+            Err(err(
+                ErrCode::SinkUnavailable,
+                "USB audio did not drain before hardware gain change",
+            ))
+        } else {
+            route.hardware_volume(gain)
+        };
+        if let Err(e) = result {
+            route.volume_warning = Some(format!("{e}; using software gain"));
+            emergency = true;
+            fallback_gain(route, gain)
+        } else {
+            1.
+        }
+    } else {
+        route.invalidate_hardware_verification();
+        if strict {
+            fallback_gain(route, gain)
+        } else if usb && mode == VolumeMode::SystemPassthrough {
+            route.volume_warning =
+                Some("USB system passthrough not available; using software gain".into());
+            fallback_gain(route, gain)
+        } else if mode == VolumeMode::UsbHardware {
+            // True mute needs no DAC write; unsupported route stays below unity.
+            if gain > 0. {
+                route.volume_warning =
+                    Some("Hardware volume not available; using software gain".into());
             }
+            fallback_gain(route, gain)
+        } else if mode == VolumeMode::SystemPassthrough {
+            1.
+        } else {
+            route.safe_software_gain(gain)
         }
     };
-    route
-        .clock
-        .volume_bits
-        .store(applied.to_bits(), Ordering::Release);
+    route.set_software_gain(applied, emergency);
     applied
+}
+impl Pipeline {
+    fn set_volume(&mut self, mode: VolumeMode, gain: f32, strict: bool, cfg: &DspConfig) {
+        let eligible = strict_source_reason(&self.visible, &self.route, cfg).is_none();
+        self.applied_volume = apply_volume(&mut self.route, mode, gain, strict, eligible);
+        self.hardware_checked = Instant::now();
+    }
+    fn strict_status(
+        &self,
+        requested: bool,
+        gain: f32,
+        cfg: &DspConfig,
+        wanted: bool,
+        ended: bool,
+    ) -> BitPerfectStatus {
+        let steady = !self.route.clock.fading.load(Ordering::Acquire)
+            && self.dsp.is_bypass()
+            && self.started
+            && self.boundary.is_none()
+            && wanted
+            && !ended
+            && !self.route.faulted()
+            && self.written() > self.route.clock.modified_until.load(Ordering::Acquire);
+        strict_evidence_status(
+            requested,
+            strict_source_reason(&self.visible, &self.route, cfg),
+            gain,
+            self.route.hardware_verified(),
+            self.applied_volume,
+            steady,
+        )
+    }
+}
+
+fn strict_evidence_status(
+    requested: bool,
+    source_reason: Option<BitPerfectReason>,
+    gain: f32,
+    hardware_verified: bool,
+    applied: f32,
+    steady: bool,
+) -> BitPerfectStatus {
+    use BitPerfectReason::*;
+    use BitPerfectStatus::{Active, Inactive};
+    if !requested {
+        return Inactive(NotRequested);
+    }
+    if let Some(reason) = source_reason {
+        return Inactive(reason);
+    }
+    if !strict_gain_ok(gain) {
+        return Inactive(SafetyGainRequired);
+    }
+    if !hardware_verified {
+        return Inactive(HardwareVolumeUnverified);
+    }
+    if applied != 1. {
+        return Inactive(SoftwareVolume);
+    }
+    if !steady {
+        return Inactive(StreamTransition);
+    }
+    Active
 }
 
 struct Player {
@@ -389,6 +560,7 @@ struct Player {
     quality: Quality,
     volume_mode: VolumeMode,
     gain: f32,
+    bit_perfect_requested: bool,
     usb: Option<UsbAttachment>,
     pipe: Option<Pipeline>,
     next: Option<Track>,
@@ -407,6 +579,7 @@ impl Default for Player {
             quality: Quality::Balanced,
             volume_mode: VolumeMode::SystemPassthrough,
             gain: 1.,
+            bit_perfect_requested: false,
             usb: None,
             pipe: None,
             next: None,
@@ -443,6 +616,7 @@ impl Player {
             self.quality,
             self.volume_mode,
             self.gain,
+            self.bit_perfect_requested,
         ) {
             Ok(p) => {
                 self.pipe = Some(p);
@@ -634,6 +808,9 @@ impl Player {
                 Ok(())
             }
             Action::Attach(fd, id) => {
+                if self.usb.as_ref().is_none_or(|u| u.id != id) {
+                    self.bit_perfect_requested = false;
+                }
                 self.usb = Some(UsbAttachment { fd, id });
                 if matches!(self.mode, OutputMode::UsbDirect | OutputMode::Auto) {
                     self.reopen(None)?
@@ -644,6 +821,7 @@ impl Player {
                 let mut r = Ok(());
                 if self.usb.as_ref().is_some_and(|u| u.id == id) {
                     self.usb = None;
+                    self.bit_perfect_requested = false;
                     if self
                         .pipe
                         .as_ref()
@@ -689,10 +867,26 @@ impl Player {
                     if mode != self.mode {
                         // A route change alone is not consent to resume sound.
                         self.mode = mode;
+                        self.bit_perfect_requested = false;
                         if mode == OutputMode::LegacyMedia3 {
                             return self.action(Action::Control(EngineCommand::Stop));
                         }
                         self.reopen(None)?;
+                    }
+                    Ok(())
+                }
+                EngineCommand::SetBitPerfect { enabled } => {
+                    if enabled == self.bit_perfect_requested {
+                        return Ok(());
+                    }
+                    self.bit_perfect_requested = enabled;
+                    // On entry, eliminate decode-ahead PCM from the prior DSP
+                    // bank. Route fade and generation fence protect queued USB.
+                    if enabled && self.pipe.is_some() {
+                        self.reposition(None)?;
+                    }
+                    if let Some(p) = &mut self.pipe {
+                        p.set_volume(self.volume_mode, self.gain, enabled, &self.cfg);
                     }
                     Ok(())
                 }
@@ -706,6 +900,12 @@ impl Player {
                     }
                     if let Some(p) = &mut self.pipe {
                         p.dsp.set_config(&config, p.track.tags)?;
+                        if self.bit_perfect_requested {
+                            // Ring was discarded above; no DSP crossfade may
+                            // live in newly generated exact PCM.
+                            p.dsp.reset();
+                            p.set_volume(self.volume_mode, self.gain, true, &config);
+                        }
                     }
                     self.cfg = config;
                     Ok(())
@@ -718,7 +918,7 @@ impl Player {
                         return Ok(());
                     }
                     if let Some(p) = &mut self.pipe {
-                        p.applied_volume = apply_volume(&mut p.route, mode, value_linear);
+                        p.set_volume(mode, value_linear, self.bit_perfect_requested, &self.cfg);
                     }
                     self.volume_mode = mode;
                     self.gain = value_linear;
@@ -769,7 +969,31 @@ impl Player {
         if self.view.ended {
             return Ok(false);
         }
-        let work = p.pump(&mut self.next, &self.cfg, self.quality)?;
+        if p.route.hardware_verified()
+            && p.applied_volume == 1.
+            && p.hardware_checked.elapsed() >= Duration::from_secs(2)
+        {
+            p.hardware_checked = Instant::now();
+            if let Err(e) = p.route.verify_hardware_volume() {
+                p.applied_volume = fallback_gain(&p.route, self.gain);
+                p.route.volume_warning = Some(format!("{e}; using software gain"));
+                p.route.set_software_gain(p.applied_volume, true);
+            }
+        }
+        if p.route.unsafe_hardware_gain() {
+            let reason = p
+                .route
+                .hardware_note()
+                .unwrap_or_else(|| "DAC gain unknown; reconnect or retry".into());
+            self.park_usb_fault(reason)?;
+            return Ok(true);
+        }
+        let work = p.pump(
+            &mut self.next,
+            &self.cfg,
+            self.quality,
+            self.bit_perfect_requested,
+        )?;
         let played = p.written();
         let enough = p.produced.saturating_sub(played)
             >= u64::from(p.route.format.sample_rate) / 25
@@ -798,6 +1022,20 @@ impl Player {
         let v = &mut self.view;
         v.load_sequence = self.loads;
         v.usb_paused = self.usb_paused;
+        v.bit_perfect_requested = self.bit_perfect_requested;
+        v.usb_volume_capability = self
+            .pipe
+            .as_ref()
+            .and_then(|p| p.route.usb_volume_capability().map(str::to_owned));
+        v.usb_hardware_verified = self
+            .pipe
+            .as_ref()
+            .is_some_and(|p| p.route.hardware_verified());
+        v.usb_hardware_note = self.pipe.as_ref().and_then(|p| {
+            p.route
+                .hardware_note()
+                .or_else(|| p.route.volume_warning.clone())
+        });
         v.android_device_id = self.pipe.as_ref().and_then(|p| p.route.android_device_id());
         v.applied_volume_linear = self.pipe.as_ref().map(|p| p.applied_volume);
         v.volume_fallback = self
@@ -835,19 +1073,12 @@ impl Player {
                 .warning
                 .clone()
                 .or_else(|| p.route.volume_warning.clone());
-            s.bit_perfect_status = bit_perfect_status(
-                s.source_format.as_ref(),
-                s.output_format,
-                p.visible.precision,
-                p.route.kind == ActiveSink::UsbUac,
-                stages,
-                s.applied_preamp_db,
-                p.route.clock.fading.load(Ordering::Acquire)
-                    || p.dsp.is_transitioning()
-                    || !p.started
-                    || p.boundary.is_some()
-                    || !self.wanted
-                    || v.ended,
+            s.bit_perfect_status = p.strict_status(
+                self.bit_perfect_requested,
+                self.gain,
+                &self.cfg,
+                self.wanted,
+                v.ended,
             );
             if !v.ended {
                 s.state = if !self.wanted {
@@ -876,6 +1107,14 @@ impl Player {
                 EngineState::Paused
             };
         }
+        v.bit_perfect_blocker = if self.bit_perfect_requested {
+            match s.bit_perfect_status {
+                BitPerfectStatus::Inactive(reason) => Some(reason),
+                _ => None,
+            }
+        } else {
+            None
+        };
         v.clone()
     }
     fn fail(&mut self, e: E) {
@@ -999,5 +1238,128 @@ mod usb_safety_tests {
                 .unwrap();
             assert!(p.pipe.is_some() && p.wanted);
         }
+    }
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+    use BitPerfectReason::*;
+    use BitPerfectStatus::{Active, Inactive};
+    #[test]
+    fn strict_requires_exact_lossless_valid_bits_and_no_dsp() {
+        let mut f = SourceFormat {
+            codec: "FLAC".into(),
+            sample_rate: 44100,
+            bit_depth: Some(24),
+            channels: 2,
+            bitrate_kbps: None,
+        };
+        let mut out = OutputFormat {
+            sample_rate: 44100,
+            channels: 2,
+            sample_format: SampleFormat::I32,
+        };
+        let mut cfg = DspConfig::default();
+        // 24 valid bits in a zero-padded 32-bit slot, never general PCM32.
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(24),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(24),
+                &cfg
+            ),
+            None
+        );
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(24),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(32),
+                &cfg
+            ),
+            Some(FormatConverted)
+        );
+        f.bit_depth = Some(32);
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(32),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(32),
+                &cfg
+            ),
+            Some(FormatConverted)
+        );
+        f.bit_depth = Some(16);
+        out.sample_format = SampleFormat::I16;
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(16),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(16),
+                &cfg
+            ),
+            None
+        );
+        assert_eq!(
+            strict_format_reason(
+                Precision::LossyOrUnknown,
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(16),
+                &cfg
+            ),
+            Some(FormatConverted)
+        );
+        cfg.peq_enabled = true;
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(16),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(16),
+                &cfg
+            ),
+            Some(DspEnabled)
+        );
+        cfg.peq_enabled = false;
+        out.sample_rate = 48000;
+        assert_eq!(
+            strict_format_reason(
+                Precision::LosslessInteger(16),
+                &f,
+                ActiveSink::UsbUac,
+                out,
+                Some(16),
+                &cfg
+            ),
+            Some(ResamplerActive)
+        );
+    }
+    #[test]
+    fn strict_unity_requires_explicit_request_low_verified_gain_and_completed_steady_frames() {
+        let s = |requested, gain, verified, applied, steady| {
+            strict_evidence_status(requested, None, gain, verified, applied, steady)
+        };
+        assert_eq!(s(false, 0.016, true, 1., true), Inactive(NotRequested));
+        assert_eq!(
+            s(true, 0.016, false, 0.016, true),
+            Inactive(HardwareVolumeUnverified)
+        );
+        assert_eq!(s(true, 1., true, 1., true), Inactive(SafetyGainRequired));
+        assert_eq!(s(true, 0., true, 0., true), Inactive(SafetyGainRequired));
+        assert_eq!(s(true, 0.016, true, 1., false), Inactive(StreamTransition));
+        assert_eq!(s(true, 0.016, true, 0.01, true), Inactive(SoftwareVolume));
+        assert_eq!(s(true, 0.016, true, 1., true), Active);
     }
 }
