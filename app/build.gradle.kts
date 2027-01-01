@@ -12,11 +12,18 @@ android {
         applicationId = "studio.pureblack"
         minSdk = 28
         targetSdk = 35
-        versionCode = 33
-        versionName = "1.15"
+        versionCode = 34
+        versionName = "1.16-alpha"
+        resValue("string", "app_label", "SONIQ")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
+        debug {
+            applicationIdSuffix = ".enginepreview"
+            // The experimental Rust engine is built for 64-bit Android.
+            ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
+            resValue("string", "app_label", "SONIQ Preview")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -29,12 +36,20 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     sourceSets {
+        getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("generated/soniq/jniLibs"))
+        getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/soniq/notices"))
         getByName("test").resources.srcDir(rootProject.file("fixtures"))
         getByName("androidTest").assets.srcDirs("schemas", rootProject.file("fixtures"))
     }
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+}
+androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+    variant.outputs.forEach { output ->
+        output.versionCode.set(38)
+        output.versionName.set("1.16-alpha5")
     }
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
@@ -61,4 +76,13 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.room:room-testing:2.7.2")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+// CI can build the .so first; -PsoniqNativeBuild=true opts into a local cargo-ndk build.
+if (providers.gradleProperty("soniqNativeBuild").orNull == "true") {
+    val native = tasks.register<Exec>("buildSoniqEngine") {
+        workingDir(rootProject.projectDir)
+        commandLine("bash", rootProject.file("engine/build-android.sh"))
+    }
+    tasks.named("preBuild").configure { dependsOn(native) }
 }

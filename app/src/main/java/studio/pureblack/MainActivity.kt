@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.*
@@ -57,7 +58,7 @@ class MainActivity : ComponentActivity() {
                         request.launch(audioPermission)
                     }
                 }, if (pickerAvailable) ({
-                    try { open.launch(arrayOf("audio/*", "application/octet-stream", "application/flac")) }
+                    try { open.launch(arrayOf("audio/*", "application/octet-stream", "application/flac", "application/ogg", "application/x-wavpack")) }
                     catch (_: android.content.ActivityNotFoundException) { model.notice.value = localized("System file picker unavailable", "Системный проводник недоступен") }
                 }) else null) }
             }
@@ -104,34 +105,37 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     navigation = { BottomTabs(dest, ::tab) }) { pad ->
-                    NavHost(nav, "library", Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad).imePadding(),
-                        enterTransition = {
-                            val from = home.indexOf(initialState.destination.route)
-                            val to = home.indexOf(targetState.destination.route)
-                            val direction = if (to in 0 until from) -1 else 1
-                            fadeIn(tween(180)) + slideInHorizontally(tween(210)) { direction * it / 18 }
-                        },
-                        exitTransition = { fadeOut(tween(110)) },
-                        popEnterTransition = { fadeIn(tween(160)) + slideInHorizontally(tween(190)) { -it / 20 } },
-                        popExitTransition = { fadeOut(tween(120)) + slideOutHorizontally(tween(160)) { it / 18 } }) {
-                        composable("library") { LibraryScreen(m, tracks, access, grant, open, { nav.navigate("album/$it") }, actions, artistIndex, ::openArtist) }
-                        composable("album/{id}") { entry ->
-                            val id = entry.arguments?.getString("id").orEmpty()
-                            val albumTracks = remember(tracks, id) { tracks.filter { it.albumId == id }.sortedWith(discOrder) }
-                            AlbumScreen(m, albumTracks, stars, current, { nav.popBackStack() }, actions, artistIndex, ::openArtist)
+                    Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad).clipToBounds().imePadding()) {
+                        NavHost(nav, "library", Modifier.fillMaxSize(),
+                            enterTransition = {
+                                val from = home.indexOf(initialState.destination.route)
+                                val to = home.indexOf(targetState.destination.route)
+                                val direction = if (to in 0 until from) -1 else 1
+                                fadeIn(tween(180)) + slideInHorizontally(tween(210)) { direction * it / 18 }
+                            },
+                            exitTransition = { fadeOut(tween(110)) },
+                            popEnterTransition = { fadeIn(tween(160)) + slideInHorizontally(tween(190)) { -it / 20 } },
+                            popExitTransition = { fadeOut(tween(120)) + slideOutHorizontally(tween(160)) { it / 18 } }) {
+                            composable("library") { LibraryScreen(m, tracks, access, grant, open, { nav.navigate("album/$it") }, actions, artistIndex, ::openArtist) }
+                            composable("album/{id}") { entry ->
+                                val id = entry.arguments?.getString("id").orEmpty()
+                                val albumTracks = remember(tracks, id) { tracks.filter { it.albumId == id }.sortedWith(discOrder) }
+                                AlbumScreen(m, albumTracks, stars, current, { nav.popBackStack() }, actions, artistIndex, ::openArtist)
+                            }
+                            composable("artist/{key}") { entry ->
+                                ArtistScreen(m, artistIndex.artists[entry.arguments?.getString("key")], tracks,
+                                    { nav.popBackStack() }, { nav.navigate("album/$it") }, actions)
+                            }
+                            composable("mixes") { Mixes(m, { nav.navigate("mix/$it") }) }
+                            composable("mix/{id}") { entry ->
+                                Playlist(m, entry.arguments?.getString("id").orEmpty(), byUri, stars, { nav.popBackStack() }, actions)
+                            }
+                            composable("settings") { SettingsScreen(m, access, grant, open) { nav.navigate("engine") } }
+                            composable("engine") { EngineScreen(m) { nav.popBackStack() } }
                         }
-                        composable("artist/{key}") { entry ->
-                            ArtistScreen(m, artistIndex.artists[entry.arguments?.getString("key")], tracks,
-                                { nav.popBackStack() }, { nav.navigate("album/$it") }, actions)
-                        }
-                        composable("mixes") { Mixes(m, { nav.navigate("mix/$it") }) }
-                        composable("mix/{id}") { entry ->
-                            Playlist(m, entry.arguments?.getString("id").orEmpty(), byUri, stars, { nav.popBackStack() }, actions)
-                        }
-                        composable("settings") { SettingsScreen(m, access, grant, open) }
+                        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
                     }
                 }
-                SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
             }
             adding?.let { AddToMix(m, it) { adding = null } }
         }

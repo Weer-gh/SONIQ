@@ -1,0 +1,35 @@
+SOURCE, MODIFICATIONS AND RELINKING
+
+SONIQ upstream: https://github.com/Weer-gh/SONIQ
+The source for this build must be obtained at the SAME revision as the APK,
+not merely from whatever version is on the default branch. The engine CI
+artifact pairs its APK with soniq-corresponding-source.tar.gz. The archive has
+SOURCE-REVISION, the Android project sources and build scripts, the native
+Cargo.lock, and the complete unmodified crates vendored under engine/vendor/.
+Read engine/README.md for the required NDK, JDK, Gradle and Rust targets.
+
+To build and relink against a modified libusb:
+  1. Extract the corresponding-source archive. In engine/ copy the vendored
+     crate matching libusb1-sys-0.7.0/ into an editable sibling directory:
+       cp -R vendor/libusb1-sys-0.7.0 local-libusb1-sys
+     The C library is in local-libusb1-sys/libusb/, the FFI and build logic in
+     local-libusb1-sys/src/ and build.rs. Make your changes there. Do not edit
+     Cargo's checksummed copy under vendor/ in place.
+  2. At the end of engine/Cargo.toml, add:
+       [patch.crates-io]
+       libusb1-sys = { path = "local-libusb1-sys" }
+     In engine/ run 'cargo update --offline -p libusb1-sys' to refresh the lock.
+     The archive includes a local vendor source configuration. Rebuilding the
+     Rust dynamic library relinks the modified C library into the SONIQ engine.
+  3. From the project root run 'bash engine/build-android.sh', then
+     './gradlew :app:assembleDebug'. Supply your own Android debug/development
+     signing key as usual; a production signing key is not needed to rebuild.
+     Android will not install a differently signed APK over an existing app;
+     use a separate test device/profile or back up user data before replacing it.
+     We impose no additional restrictions on changes for personal use or
+     investigation/debugging of modifications to the linked LGPL library.
+
+The corresponding sources of MPL-covered Symphonia crates (including original
+notices) and of the WavPack add-on are likewise inside engine/vendor/. For
+upstream sources and exact versions see NOTICES.txt and engine/Cargo.lock.
+These notes concern the native engine, not application-level permissions.

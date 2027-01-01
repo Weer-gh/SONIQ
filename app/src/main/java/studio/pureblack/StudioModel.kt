@@ -14,6 +14,8 @@ import androidx.media3.common.*
 import androidx.media3.session.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import studio.pureblack.engine.EngineMode
+import studio.pureblack.engine.selectMode
 import studio.pureblack.library.*
 import studio.pureblack.playback.*
 
@@ -63,12 +65,22 @@ class StudioModel(val studio: StudioApp) : AndroidViewModel(studio) {
             while (isActive) { position.value = control?.currentPosition?.coerceAtLeast(0) ?: 0L; delay(300) }
         }
     }
+    fun selectEngineMode(mode: EngineMode) {
+        studio.engine.change { it.selectMode(mode) }
+        if (mode == EngineMode.UsbDirect) requestEngineUsb()
+    }
+    fun requestEngineUsb() {
+        future.addListener({ runCatching { future.get() }.getOrNull()?.sendCustomCommand(
+            SessionCommand(REQUEST_USB, Bundle.EMPTY), Bundle.EMPTY) }, ContextCompat.getMainExecutor(studio))
+    }
     private fun update(refreshQueue: Boolean = true) {
         val p = control ?: return
         val error = p.playerError?.let { when (it.errorCode) {
             PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND, PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> localized("File access denied", "Нет доступа к файлу")
             PlaybackException.ERROR_CODE_DECODING_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> localized("Could not decode audio", "Не удалось декодировать аудио")
-            else -> localized("Playback error · ${it.errorCodeName}", "Ошибка воспроизведения · ${it.errorCodeName}")
+            else -> if (studio.engine.report.value.native && !it.message.isNullOrBlank())
+                localized("${it.message}. Try Standard · Media3 in Settings.", "${it.message}. Попробуй «Стандартный · Media3» в настройках.")
+            else localized("Playback error · ${it.errorCodeName}", "Ошибка воспроизведения · ${it.errorCodeName}")
         } }
         val items = if (refreshQueue) (0 until p.mediaItemCount).map(p::getMediaItemAt) else playing.value.items
         playing.value = Playing(items, p.currentMediaItemIndex, p.isPlaying,

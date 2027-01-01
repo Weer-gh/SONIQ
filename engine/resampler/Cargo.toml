@@ -1,0 +1,10 @@
+[package]
+name = "resampler"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Streamed, delay-compensated bandlimited sample rate conversion for SONIQ"
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+rubato = { version = "=0.16.2", default-features = false }

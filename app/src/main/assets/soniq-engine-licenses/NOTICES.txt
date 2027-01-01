@@ -1,0 +1,326 @@
+SONIQ · Native engine / Open-source notices
+
+SONIQ is GPL-3.0-only. See SONIQ-GPL-3.0.txt.
+This index includes runtime, proc-macro and build dependencies for the Android
+engine. Manifest license expressions are upstream declarations; copyright notices
+and complete accompanying license texts follow in CRATE-LICENSES.txt. Sources
+are identified by exact version below and by checksum in engine/Cargo.lock.
+A registry source archive for any <name>/<version> listed below is available at:
+https://crates.io/api/v1/crates/<name>/<version>/download
+
+FURTHER NATIVE COMPONENTS
+• libusb1-sys (the MIT Rust wrapper) bundles libusb 1.0.27.11882, which is not
+  MIT. libusb is statically linked, © the named contributors. See the original
+  libusb-COPYING.txt (LGPL-2.1-or-later) and libusb-AUTHORS.txt; source and
+  rebuild/relink directions are in SOURCE-AND-RELINK.txt.
+• oboe-sys contains Google Oboe 1.8.1 and OboeExt: Apache-2.0. The associated
+  AOSP copyright notices are included below. Sources are inside the exact
+  oboe-sys crate (oboe/ and oboe-ext/); https://github.com/google/oboe.
+• Project Symphonia crates are MPL-2.0. For the WavPack add-on 0.1.1 the
+  published Cargo manifest declares GPL-3.0-or-later, while its distributed
+  LICENSE, README and Rust source headers say MPL-2.0. Both texts and all
+  original file notices are preserved; no permission broader than the upstream
+  terms is implied. This is the Rust add-on, not the C WavPack library.
+• Rust std and Android NDK runtime notices are supplied by the actual toolchains
+  under toolchain/ in native APK builds. SONIQ does not own those components.
+
+REGISTRY PACKAGES (package / manifest license / included texts / sources)
+autocfg 1.5.2 | Apache-2.0 OR MIT
+  autocfg-1.5.2/LICENSE-APACHE; autocfg-1.5.2/LICENSE-MIT
+  https://crates.io/crates/autocfg/1.5.2
+  https://github.com/cuviper/autocfg
+  Authors (manifest): Josh Stone <cuviper@gmail.com>
+bitflags 2.13.3 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/bitflags/2.13.3
+  https://github.com/bitflags/bitflags
+bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT
+  bytemuck-1.25.2/LICENSE-APACHE; bytemuck-1.25.2/LICENSE-MIT; bytemuck-1.25.2/LICENSE-ZLIB
+  https://crates.io/crates/bytemuck/1.25.2
+  https://github.com/Lokathor/bytemuck
+  Authors (manifest): Lokathor <zefria@gmail.com>
+bytes 1.12.2 | MIT
+  bytes-1.12.2/LICENSE
+  https://crates.io/crates/bytes/1.12.2
+  https://github.com/tokio-rs/bytes
+  Authors (manifest): Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+cc 1.16.0 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; cc-1.16.0/LICENSE-MIT
+  https://crates.io/crates/cc/1.16.0
+  https://github.com/rust-lang/cc-rs
+cesu8 1.1.0 | Apache-2.0/MIT
+  Apache-2.0
+  https://crates.io/crates/cesu8/1.1.0
+  https://github.com/emk/cesu8-rs
+  Authors (manifest): Eric Kidd <git@randomhacks.net>
+cfg-if 1.0.5 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; cc-1.16.0/LICENSE-MIT
+  https://crates.io/crates/cfg-if/1.0.5
+  https://github.com/rust-lang/cfg-if
+  Authors (manifest): Alex Crichton <alex@alexcrichton.com>
+combine 4.6.10 | MIT
+  combine-4.6.10/LICENSE
+  https://crates.io/crates/combine/4.6.10
+  https://github.com/Marwes/combine
+  Authors (manifest): Markus Westerlind <marwes91@gmail.com>
+extended 0.1.0 | MIT
+  extended-0.1.0/LICENSE.txt
+  https://crates.io/crates/extended/0.1.0
+  https://github.com/depp/extended-rs
+  Authors (manifest): Dietrich Epp <depp@zdome.net>
+find-msvc-tools 0.1.18 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; cc-1.16.0/LICENSE-MIT
+  https://crates.io/crates/find-msvc-tools/0.1.18
+  https://github.com/rust-lang/cc-rs
+itoa 1.0.19 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/itoa/1.0.19
+  https://github.com/dtolnay/itoa
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+jni 0.21.1 | MIT/Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; jni-0.21.1/LICENSE-MIT
+  https://crates.io/crates/jni/0.21.1
+  https://github.com/jni-rs/jni-rs
+  Authors (manifest): Josh Chase <josh@prevoty.com>
+jni-sys 0.3.1 | MIT OR Apache-2.0
+  jni-sys-0.3.1/LICENSE-APACHE; jni-sys-0.3.1/LICENSE-MIT
+  https://crates.io/crates/jni-sys/0.3.1
+  https://github.com/jni-rs/jni-sys
+  Authors (manifest): Steven Fackler <sfackler@gmail.com>
+jni-sys 0.4.1 | MIT OR Apache-2.0
+  jni-sys-0.3.1/LICENSE-APACHE; jni-sys-0.3.1/LICENSE-MIT
+  https://crates.io/crates/jni-sys/0.4.1
+  https://github.com/jni-rs/jni-sys
+  Authors (manifest): Steven Fackler <sfackler@gmail.com>, Robert Bragg <robert@sixbynine.org>
+jni-sys-macros 0.4.1 | MIT OR Apache-2.0
+  Apache-2.0
+  https://crates.io/crates/jni-sys-macros/0.4.1
+  https://github.com/jni-rs/jni-sys
+  Authors (manifest): Robert Bragg <robert@sixbynine.org>
+jobserver 0.1.36 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; cc-1.16.0/LICENSE-MIT
+  https://crates.io/crates/jobserver/0.1.36
+  https://github.com/rust-lang/jobserver-rs
+  Authors (manifest): Alex Crichton <alex@alexcrichton.com>
+lazy_static 1.5.1 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/lazy_static/1.5.1
+  https://github.com/rust-lang-nursery/lazy-static.rs
+  Authors (manifest): Marvin Löbel <loebel.marvin@gmail.com>
+libc 0.2.192 | MIT OR Apache-2.0
+  Apache-2.0; libc-0.2.192/LICENSE-MIT
+  https://crates.io/crates/libc/0.2.192
+  https://github.com/rust-lang/libc
+libusb1-sys 0.7.0 | MIT
+  libusb1-sys-0.7.0/LICENSE
+  https://crates.io/crates/libusb1-sys/0.7.0
+  https://github.com/a1ien/rusb.git
+  Authors (manifest): David Cuddeback <david.cuddeback@gmail.com>, Ilya Averyanov <a1ien.n3t@gmail.com>
+log 0.4.35 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/log/0.4.35
+  https://github.com/rust-lang/log
+  Authors (manifest): The Rust Project Developers
+memchr 2.8.4 | Unlicense OR MIT
+  memchr-2.8.4/COPYING; memchr-2.8.4/LICENSE-MIT; memchr-2.8.4/UNLICENSE
+  https://crates.io/crates/memchr/2.8.4
+  https://github.com/BurntSushi/memchr
+  Authors (manifest): Andrew Gallant <jamslam@gmail.com>, bluss
+num-complex 0.4.6 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/num-complex/0.4.6
+  https://github.com/rust-num/num-complex
+  Authors (manifest): The Rust Project Developers
+num-derive 0.4.2 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/num-derive/0.4.2
+  https://github.com/rust-num/num-derive
+  Authors (manifest): The Rust Project Developers
+num-integer 0.1.47 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/num-integer/0.1.47
+  https://github.com/rust-num/num-integer
+  Authors (manifest): The Rust Project Developers
+num-traits 0.2.19 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/num-traits/0.2.19
+  https://github.com/rust-num/num-traits
+  Authors (manifest): The Rust Project Developers
+oboe 0.6.1 | Apache-2.0
+  Apache-2.0
+  https://crates.io/crates/oboe/0.6.1
+  https://github.com/katyo/oboe-rs
+  Authors (manifest): K. <kayo@illumium.org>
+oboe-sys 0.6.1 | Apache-2.0
+  Apache-2.0
+  https://crates.io/crates/oboe-sys/0.6.1
+  https://github.com/katyo/oboe-rs
+  Authors (manifest): K. <kayo@illumium.org>
+pkg-config 0.3.34 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; cc-1.16.0/LICENSE-MIT
+  https://crates.io/crates/pkg-config/0.3.34
+  https://github.com/rust-lang/pkg-config-rs
+  Authors (manifest): Alex Crichton <alex@alexcrichton.com>
+proc-macro2 1.0.113 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/proc-macro2/1.0.113
+  https://github.com/dtolnay/proc-macro2
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
+quote 1.0.47 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/quote/1.0.47
+  https://github.com/dtolnay/quote
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+regex-lite 0.1.9 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; bitflags-2.13.3/LICENSE-MIT
+  https://crates.io/crates/regex-lite/0.1.9
+  https://github.com/rust-lang/regex
+  Authors (manifest): The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+rubato 0.16.2 | MIT
+  rubato-0.16.2/LICENSE.txt
+  https://crates.io/crates/rubato/0.16.2
+  https://github.com/HEnquist/rubato
+  Authors (manifest): HEnquist <henrik.enquist@gmail.com>
+same-file 1.0.6 | Unlicense/MIT
+  memchr-2.8.4/COPYING; same-file-1.0.6/LICENSE-MIT; memchr-2.8.4/UNLICENSE
+  https://crates.io/crates/same-file/1.0.6
+  https://github.com/BurntSushi/same-file
+  Authors (manifest): Andrew Gallant <jamslam@gmail.com>
+serde 1.0.230 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/serde/1.0.230
+  https://github.com/serde-rs/serde
+  Authors (manifest): Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_core 1.0.230 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/serde_core/1.0.230
+  https://github.com/serde-rs/serde
+  Authors (manifest): Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_derive 1.0.230 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/serde_derive/1.0.230
+  https://github.com/serde-rs/serde
+  Authors (manifest): Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_json 1.0.157 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/serde_json/1.0.157
+  https://github.com/serde-rs/json
+shlex 2.0.1 | MIT OR Apache-2.0
+  shlex-2.0.1/LICENSE-APACHE; shlex-2.0.1/LICENSE-MIT
+  https://crates.io/crates/shlex/2.0.1
+  https://github.com/comex/rust-shlex
+  Authors (manifest): comex <comexk@gmail.com>, Fenhl <fenhl@fenhl.net>, Adrian Taylor <adetaylor@chromium.org>, Alex Touchet <alextouchet@outlook.com>, Daniel Parks <dp+git@oxidized.org>, Garrett Berg <googberg@gmail.com>
+smallvec 1.16.7 | MIT OR Apache-2.0
+  autocfg-1.5.2/LICENSE-APACHE; smallvec-1.16.7/LICENSE-MIT
+  https://crates.io/crates/smallvec/1.16.7
+  https://github.com/smallvec/smallvec
+  Authors (manifest): The Servo Project Developers
+symphonia 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-bundle-flac 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-bundle-flac/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-bundle-mp3 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-bundle-mp3/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-pcm 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-codec-pcm/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-vorbis 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-codec-vorbis/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-wavpack 0.1.1 | GPL-3.0-or-later
+  symphonia-0.6.1/LICENSE; SONIQ-GPL-3.0.txt (GPLv3 license text)
+  https://crates.io/crates/symphonia-codec-wavpack/0.1.1
+  https://github.com/pierreaubert/symphonia-add-ons
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-common 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-common/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-core 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-core/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-ogg 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-format-ogg/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-riff 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-format-riff/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>, dedobbin <dedobbindedobbin@gmail.com>
+symphonia-metadata 0.6.1 | MPL-2.0
+  symphonia-0.6.1/LICENSE
+  https://crates.io/crates/symphonia-metadata/0.6.1
+  https://github.com/pdeljanov/Symphonia
+  Authors (manifest): Philip Deljanov <philip.deljanov@gmail.com>
+syn 2.0.119 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/syn/2.0.119
+  https://github.com/dtolnay/syn
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+syn 3.0.12 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/syn/3.0.12
+  https://github.com/dtolnay/syn
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+thiserror 1.0.69 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/thiserror/1.0.69
+  https://github.com/dtolnay/thiserror
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+thiserror-impl 1.0.69 | MIT OR Apache-2.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/thiserror-impl/1.0.69
+  https://github.com/dtolnay/thiserror
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+unicode-ident 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0
+  Apache-2.0; itoa-1.0.19/LICENSE-MIT; unicode-ident-1.0.27/LICENSE-UNICODE
+  https://crates.io/crates/unicode-ident/1.0.27
+  https://github.com/dtolnay/unicode-ident
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+walkdir 2.5.1 | Unlicense/MIT
+  memchr-2.8.4/COPYING; memchr-2.8.4/LICENSE-MIT; memchr-2.8.4/UNLICENSE
+  https://crates.io/crates/walkdir/2.5.1
+  https://github.com/BurntSushi/walkdir
+  Authors (manifest): Andrew Gallant <jamslam@gmail.com>
+zmij 1.0.23 | MIT
+  itoa-1.0.19/LICENSE-MIT
+  https://crates.io/crates/zmij/1.0.23
+  https://github.com/dtolnay/zmij
+  Authors (manifest): David Tolnay <dtolnay@gmail.com>
+
+Original notices from the bundled Oboe / OboeExt source:
+Copyright (C) 2015 The Android Open Source Project
+Copyright (C) 2016 The Android Open Source Project
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2018 The Android Open Source Project
+Copyright (C) 2019 The Android Open Source Project
+Copyright (C) 2022 The Android Open Source Project
+Copyright 2015 The Android Open Source Project
+Copyright 2016 The Android Open Source Project
+Copyright 2017 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+cesu8 1.1.0 adapts Rust's libcore/str.rs: copyright by The Rust Project Developers and individual Rust contributors (crate README).

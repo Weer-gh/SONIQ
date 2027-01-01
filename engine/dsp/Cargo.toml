@@ -1,0 +1,9 @@
+[package]
+name = "dsp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Portable worker-side ReplayGain, parametric EQ and limiter for SONIQ"
+
+[dependencies]
+engine-api = { path = "../engine-api" }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["engine-api", "decoder", "ring-buffer", "dsp", "resampler", "soniq-engine-android"]
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+[workspace.dependencies]
+engine-api = { path = "engine-api" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+[profile.release]
+lto = "thin"
+codegen-units = 1

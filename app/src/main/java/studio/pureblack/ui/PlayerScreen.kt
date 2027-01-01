@@ -246,7 +246,8 @@ import studio.pureblack.playback.*
     }
     if (details && t != null) {
         val out by m.studio.output.collectAsStateWithLifecycle()
-        TrackDetails(t, out) { details = false }
+        val engine by m.studio.engine.report.collectAsStateWithLifecycle()
+        TrackDetails(t, out, engine) { details = false }
     }
 }
 @Composable private fun Seek(m: StudioModel, p: Playing) {
