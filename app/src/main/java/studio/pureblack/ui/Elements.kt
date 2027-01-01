@@ -63,7 +63,13 @@ val Line = Color(0xff292929)
 val Shape = RoundedCornerShape(14.dp)
 val BlackTheme = darkColorScheme(primary = Paper, onPrimary = Ink, secondary = Paper, background = Ink,
     onBackground = Paper, surface = Ink, onSurface = Paper, surfaceVariant = Panel, onSurfaceVariant = Soft,
-    primaryContainer = Panel, onPrimaryContainer = Paper, outline = Muted)
+    primaryContainer = Panel, onPrimaryContainer = Paper, onSecondary = Ink,
+    secondaryContainer = Line, onSecondaryContainer = Paper, tertiary = Soft, onTertiary = Ink,
+    tertiaryContainer = Line, onTertiaryContainer = Paper, surfaceTint = Paper,
+    surfaceContainerLowest = Ink, surfaceContainerLow = Color(0xff111111), surfaceContainer = Panel,
+    surfaceContainerHigh = Color(0xff202020), surfaceContainerHighest = Line,
+    surfaceDim = Ink, surfaceBright = Color(0xff333333), outline = Muted, outlineVariant = Line,
+    inverseSurface = Paper, inverseOnSurface = Ink, inversePrimary = Panel)
 fun time(ms: Long?) = ms?.coerceAtLeast(0)?.div(1000)?.let { "%d:%02d".format(it / 60, it % 60) } ?: "—"
 
 @Composable fun Glyph(icon: ImageVector, title: String, enabled: Boolean = true, tint: Color = Paper, click: () -> Unit) {

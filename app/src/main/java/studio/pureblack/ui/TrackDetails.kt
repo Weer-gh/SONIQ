@@ -20,13 +20,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import studio.pureblack.engine.EngineReport
 import studio.pureblack.library.Track
 import studio.pureblack.library.artistDisplay
 import studio.pureblack.library.formatLine
 import studio.pureblack.playback.OutputState
 import studio.pureblack.playback.rateKhz
 
-@Composable internal fun TrackDetails(track: Track, output: OutputState, close: () -> Unit) {
+@Composable internal fun TrackDetails(track: Track, output: OutputState, engine: EngineReport, close: () -> Unit) {
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Color(0xff101010), contentColor = Paper, dragHandle = null) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
@@ -50,17 +51,30 @@ import studio.pureblack.playback.rateKhz
                 if (layout != null || duration != null) DetailLine(localized("Recording", "Запись"), listOfNotNull(layout, duration).joinToString(" · "))
             }
             DetailsSection(localized("Current audio stream", "Текущий аудиопоток")) {
-                DetailLine(localized("Player output", "Вывод плеера"), output.stream?.replace("кан.", localized("ch.", "кан.")) ?: localized("No active stream", "Нет активного потока"))
-                DetailLine(localized("Audio route", "Маршрут"), displayLabel(output.route))
-                if (output.detail.isNotEmpty()) {
-                    DetailLine(localized("USB mode", "Режим USB"), displayLabel(output.status))
-                    Text(displayLabel(output.detail), color = Soft, fontSize = 12.sp, lineHeight = 16.sp)
+                // Use the same live native format that the signal-path screen uses, never infer PCM from the file.
+                val j = engine.snapshot
+                val stream = if (engine.native) nativePcmLabel(j?.optJSONObject("output_format")) else output.stream
+                DetailLine(localized("Player output", "Вывод плеера"), stream?.replace("кан.", localized("ch.", "кан."))
+                    ?: localized("Format not reported", "Формат потока не указан"))
+                if (engine.native) {
+                    DetailLine(localized("Audio route", "Маршрут"), sinkLabel(j?.takeUnless { it.isNull("active_sink") }?.optString("active_sink") ?: "—"))
+                    j?.optJSONObject("bit_perfect_status")?.let { bit ->
+                        DetailLine("Bit-perfect", engineReason(if(bit.optString("status")=="Active") "Active" else bit.optString("reason","—")))
+                    }
+                    val notice = engine.issue ?: j?.optJSONObject("last_error")?.optString("message")
+                    notice?.takeIf { it.isNotBlank() }?.let { Text(engineReason(it), color=Soft, fontSize=12.sp) }
+                } else {
+                    DetailLine(localized("Audio route", "Маршрут"), displayLabel(output.route))
+                    if (output.detail.isNotEmpty()) {
+                        DetailLine(localized("USB mode", "Режим USB"), displayLabel(output.status))
+                        Text(displayLabel(output.detail), color = Soft, fontSize = 12.sp, lineHeight = 16.sp)
+                    }
                 }
             }
             DetailsSection(localized("Output device", "Устройство вывода")) {
                 val device = output.device
                 if (device == null) {
-                    Text(localized("Start playback to see the audio route", "Маршрут появится при воспроизведении"), color = Soft, fontSize = 14.sp)
+                    Text(localized("No device details reported", "Нет сведений об устройстве"), color = Soft, fontSize = 14.sp)
                 } else {
                     DetailLine(if (output.currentDevice) localized("Device", "Устройство") else localized("Last output", "Последний вывод"), displayLabel(device.name))
                     device.connection?.let { DetailLine(localized("Connection", "Подключение"), displayLabel(it)) }

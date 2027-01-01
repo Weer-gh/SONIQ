@@ -13,6 +13,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -28,7 +30,7 @@ private fun modeName(mode: EngineMode) = when (mode) {
     EngineMode.Oboe -> localized("System audio · Oboe","Системный звук · Oboe")
     EngineMode.UsbDirect -> "USB Direct"
 }
-private fun reason(key: String) = when (key) {
+internal fun engineReason(key: String) = when (key) {
     "Active" -> localized("Active","Активен")
     "NoSource" -> localized("No track loaded","Нет источника")
     "SampleRateMismatch" -> localized("Sample rates differ","Частоты не совпадают")
@@ -39,13 +41,19 @@ private fun reason(key: String) = when (key) {
     "UsbDescriptorUnsupported" -> localized("USB format unsupported","Формат USB не поддерживается")
     "FirmwareFallback" -> localized("System fallback","Резервный вывод")
     "UnverifiedRoute" -> localized("Route not verifiable","Тракт не подтверждён")
-    "SoftwareVolume" -> localized("Software volume","Программная громкость")
+    "SoftwareVolume" -> localized("Off: software volume changes the samples","Не активен: программная громкость меняет отсчёты")
     "StreamTransition" -> localized("Track transition","Смена трека")
     "EngineUnavailable" -> localized("Native library unavailable. Using Media3.","Нативная библиотека недоступна. Используется Media3.")
     "UsbDeviceMissing" -> localized("No USB audio DAC connected","USB-ЦАП не подключён")
     "AudioFocusDenied" -> localized("Audio focus denied","Нет аудиофокуса")
     "UsbOpenFailed" -> localized("Could not open DAC","Не удалось открыть ЦАП")
-    else -> key
+    "UsbPermissionPending" -> localized("Waiting for Android USB permission","Ожидаем разрешение Android на USB")
+    else -> when {
+        key.contains("using software gain",ignoreCase=true) -> localized("Hardware volume unavailable; SONIQ is adjusting the samples instead.",
+            "Аппаратная громкость недоступна. Уровень меняет SONIQ.")
+        key.contains("No permitted USB DAC", ignoreCase=true) -> localized("Connect the DAC and allow USB access.", "Подключи ЦАП и разреши доступ к USB.")
+        else -> key
+    }
 }
 private fun stateLabel(key:String) = when(key) {
     "Idle" -> localized("Idle","Остановлен")
@@ -60,9 +68,10 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
 
 @Composable fun EngineScreen(m: StudioModel, back: () -> Unit) {
     val opts by m.studio.engine.options.collectAsStateWithLifecycle()
-    var confirmDirectVolume by rememberSaveable { mutableStateOf(false) }
+    val report by m.studio.engine.report.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+    val scrollState = key(tab) { rememberScrollState() }
+    Column(Modifier.fillMaxSize().verticalScroll(scrollState).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Glyph(Icons.AutoMirrored.Rounded.ArrowBack, localized("Back","Назад"), click = back)
@@ -78,15 +87,23 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
                 EnginePanel(localized("Playback engine","Движок воспроизведения")) {
                     EngineMode.entries.forEach { mode ->
                         val enabled = mode == EngineMode.LegacyMedia3 || NativeBindings.available
-                        Row(Modifier.fillMaxWidth().clickable(enabled) { m.studio.engine.change { it.selectMode(mode) } },
+                        Row(Modifier.fillMaxWidth().clickable(enabled) {
+                            m.selectEngineMode(mode)
+                        },
                             verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = opts.mode == mode,enabled = enabled,onClick = null, modifier = Modifier.padding(12.dp))
                             Text(modeName(mode),color = if (enabled) Paper else Muted,modifier = Modifier.padding(vertical = 10.dp))
                         }
                     }
-                    Label(if (!NativeBindings.available) reason("EngineUnavailable") else
-                        localized("USB Direct is experimental. If the DAC is unavailable, the native engine can use Oboe.",
-                            "USB Direct экспериментален. Если ЦАП недоступен, нативный движок может перейти на Oboe."),lines = 5)
+                    Label(if (!NativeBindings.available) engineReason("EngineUnavailable") else
+                        when (opts.mode) {
+                            EngineMode.LegacyMedia3 -> localized("Standard Android playback.", "Стандартный вывод Android.")
+                            EngineMode.Oboe -> localized("Uses the Android mixer. Recommended for Bluetooth.", "Через микшер Android. Подходит для Bluetooth.")
+                            EngineMode.Auto -> localized("Uses a permitted DAC when available; otherwise uses Oboe.", "Если доступен ЦАП с разрешением, используется USB. Иначе используется Oboe.")
+                            EngineMode.UsbDirect -> localized("Bypasses the Android mixer. Connect your DAC, then allow USB access.", "В обход микшера Android. Подключи ЦАП и разреши доступ к USB.")
+                        },lines = 5)
+                    if (opts.mode in listOf(EngineMode.Auto, EngineMode.UsbDirect))
+                        report.issue?.takeIf { it.isNotBlank() }?.let { Label(engineReason(it), lines=4) }
                     NativeBindings.loadError?.let { error ->
                         Label(localized("Engine load error (not a USB connection issue):",
                             "Ошибка загрузки движка (не связана с подключением USB):") + " " + error, lines = 6)
@@ -94,18 +111,16 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
                     if (opts.mode in listOf(EngineMode.Auto,EngineMode.UsbDirect)) WideButton(localized("Connect USB DAC","Подключить USB-ЦАП"),
                         Icons.Rounded.Usb, click = m::requestEngineUsb)
                 }
-                if (opts.mode != EngineMode.LegacyMedia3 && NativeBindings.available) EnginePanel(localized("Volume","Громкость")) {
-                    val names = listOf(localized("System","Системная"), localized("Software","Программная"), localized("DAC hardware","Аппаратная ЦАП"))
-                    OptionMenu(localized("Control","Управление"),names[opts.volumeMode.ordinal],names) { i ->
-                        if (i==LevelMode.SystemPassthrough.ordinal && opts.mode in listOf(EngineMode.Auto,EngineMode.UsbDirect))
-                            confirmDirectVolume=true
-                        else m.studio.engine.change { it.copy(volumeMode = LevelMode.entries[i],volume = minOf(.1f,it.volume)) }
+                if (opts.mode != EngineMode.LegacyMedia3 && NativeBindings.available) {
+                    key(opts.profileName, opts.usbProfile, opts.mode, opts.volumeMode) { VolumePanel(m, opts, report) }
+                    EnginePanel(localized("Sample rate conversion","Преобразование частоты")) {
+                        val labels = listOf(localized("Balanced","Баланс"), localized("High","Высокое"))
+                        OptionMenu(localized("Quality","Качество"), labels[if (opts.quality=="High") 1 else 0], labels) { i ->
+                            m.studio.engine.change { it.copy(quality=if (i==1) "High" else "Balanced") }
+                        }
+                        Label(localized("Used only when the file and output sample rates differ.",
+                            "Работает только тогда, когда частота файла отличается от частоты вывода."),lines=3)
                     }
-                    OptionMenu(localized("Resampler quality","Качество ресемплера"),opts.quality,listOf("Balanced","High")) { i ->
-                        m.studio.engine.change { it.copy(quality=if (i==1) "High" else "Balanced") }
-                    }
-                    if (opts.volumeMode != LevelMode.SystemPassthrough) TuningSlider(localized("Level","Уровень"),
-                        opts.volume*100,0f..100f,"%") { v -> m.studio.engine.change { it.copy(volume = v/100) } }
                 }
             }
             1 -> PathPanel(m)
@@ -116,14 +131,59 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
         }
         Spacer(Modifier.height(20.dp))
     }
-    if(confirmDirectVolume) AlertDialog(onDismissRequest={confirmDirectVolume=false},containerColor=Panel,
-        title={Text(localized("Use passthrough?","Включить сквозной режим?"))},
-        text={Text(localized("Direct USB bypasses the system mixer. Android volume buttons may not lower the level. Turn your DAC down first.",
-            "Прямой USB обходит системный микшер. Кнопки громкости Android могут не уменьшать уровень. Сначала убавь громкость на ЦАПе."))},
-        confirmButton={TextButton(onClick={m.studio.engine.change { it.copy(volumeMode=LevelMode.SystemPassthrough) };confirmDirectVolume=false}){
-            Text(localized("Use passthrough","Включить"))}},
-        dismissButton={TextButton(onClick={confirmDirectVolume=false}){Text(localized("Cancel","Отмена"))}})
 }
+
+// Limit abrupt increases above the quiet startup region; this is a gain guard, not an SPL estimate.
+internal fun needsGainConfirmation(before: Float, after: Float) = after > .016f && after > 2f * before
+
+private fun gainLabel(gain: Float): String = when {
+    !gain.isFinite() || gain < 0f -> "—"
+    gain == 0f -> localized("Mute", "Без звука")
+    else -> String.format(Locale.ROOT, "%.1f dB", VolumeScale.db(gain))
+}
+
+@Composable private fun VolumePanel(m: StudioModel, opts: EngineOptions, report: EngineReport) {
+    val direct = opts.usbProfile || opts.mode == EngineMode.UsbDirect || report.snapshot?.optString("active_sink") == "UsbUac"
+    val names = mapOf(LevelMode.SystemPassthrough to localized("System","Системная"),
+        LevelMode.Software to localized("Software","Программная"), LevelMode.UsbHardware to localized("DAC hardware","Аппаратная ЦАП"))
+    val choices = LevelMode.entries.filterNot { direct && it == LevelMode.SystemPassthrough }
+    EnginePanel(localized("Volume","Громкость")) {
+        opts.profileName?.let { Info(localized("Device profile","Профиль устройства"), it) }
+        OptionMenu(localized("Control","Управление"), names.getValue(opts.volumeMode),choices.map { names.getValue(it) }) { index ->
+            m.studio.engine.change { it.selectVolumeMode(choices[index]) }
+        }
+        if (opts.volumeMode == LevelMode.SystemPassthrough) {
+            Label(localized("Use the phone’s media volume buttons.", "Регулируй громкость кнопками телефона."), lines=3)
+        } else {
+            var drag by remember(opts.volume) { mutableStateOf<Float?>(null) }
+            var pending by remember(opts.volume) { mutableStateOf<Float?>(null) }
+            val level = drag ?: VolumeScale.position(opts.volume)
+            val requested = drag?.let { VolumeScale.gain(it) } ?: opts.volume
+            val label = localized("Volume level", "Уровень громкости")
+            Info(label, gainLabel(requested))
+            Slider(value = level.coerceIn(0f,100f), valueRange = 0f..100f,
+                modifier = Modifier.semantics { contentDescription = label },
+                onValueChange = { drag = it }, onValueChangeFinished = {
+                    drag?.let { v ->
+                        val g = VolumeScale.gain(v)
+                        // A stray tap must not jump straight from sensitive-IEM levels to near full output.
+                        if (direct && needsGainConfirmation(opts.volume, g)) pending = g
+                        else m.studio.engine.change { it.copy(volume = g) }
+                    }
+                    drag = null
+                })
+            if (report.snapshot?.optBoolean("volume_fallback") == true)
+                Label(engineReason("using software gain"),lines=3)
+            pending?.let { target -> AlertDialog(onDismissRequest={pending=null},containerColor=Panel,
+                title={Text(localized("Raise DAC level?", "Увеличить громкость?"))},
+                text={Text(localized("Large increase: ", "Большой скачок: ") + gainLabel(opts.volume) + " → " + gainLabel(target))},
+                confirmButton={TextButton(onClick={m.studio.engine.change { it.copy(volume=target) }; pending=null}) {
+                    Text(localized("Increase", "Увеличить")) }},
+                dismissButton={TextButton(onClick={pending=null}) { Text(localized("Cancel","Отмена")) }}) }
+        }
+    }
+}
+
 @Composable private fun EnginePanel(label: String, content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxWidth(),shape = Shape,color = Panel) {
         Column(Modifier.padding(16.dp),verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -143,7 +203,7 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
     val legacy by m.studio.output.collectAsStateWithLifecycle()
     val j = report.snapshot
     EnginePanel(localized("Live signal path","Тракт в реальном времени")) {
-        Info(localized("Output","Вывод"), if (report.native) j.field("active_sink") else "LegacyMedia3")
+        Info(localized("Output","Вывод"), if (report.native) sinkLabel(j.field("active_sink")) else "Media3")
         if (!report.native) {
             Info(localized("Route","Маршрут"),displayLabel(legacy.route))
             Info(localized("Output PCM","Выходной PCM"),legacy.stream ?: "—")
@@ -155,24 +215,76 @@ private fun JSONObject?.field(k: String) = this?.takeUnless { it.isNull(k) }?.op
             Info(localized("Source codec","Кодек"),src.field("codec"))
             Info(localized("Source PCM","Исходный PCM"),if(src==null) "—" else "${src.field("sample_rate")} Hz · ${src.field("bit_depth")} bit · ${src.field("channels")} ch")
             Info(localized("Bitrate","Битрейт"),src.field("bitrate_kbps") + " kbps")
-            Info(localized("Output PCM","Выходной PCM"), if(out==null) "—" else "${out.field("sample_rate")} Hz · ${out.field("sample_format")} · ${out.field("channels")} ch")
+            Info(localized("Output PCM","Выходной PCM"), nativePcmLabel(out) ?: "—")
             val bit = j?.optJSONObject("bit_perfect_status")
-            Info("Bit-perfect", if (bit?.optString("status") == "Active") reason("Active") else reason(bit.field("reason")))
+            Info("Bit-perfect", if (bit?.optString("status") == "Active") engineReason("Active") else engineReason(bit.field("reason")))
             val rates = j?.optJSONArray("device_supported_rates")
             Info(localized("DAC rates (Hz)","Частоты ЦАП (Гц)"),rates?.let { a -> (0 until a.length()).joinToString(" · ") { a.getString(it) } }?.ifEmpty { "—" } ?: "—")
             val stages = j?.optJSONObject("dsp_active_stages")
             Info("DSP",listOf("replay_gain" to "ReplayGain","peq" to "PEQ","resampler" to localized("Resampler","Ресемплер"),
                 "limiter" to localized("Limiter","Лимитер"),"software_volume" to localized("Volume","Громкость"))
                 .filter { stages?.optBoolean(it.first) == true }.joinToString(" · ") { it.second }.ifEmpty { "—" })
-            Info(localized("Applied gain","Усиление"),j.field("applied_preamp_db") + " dB")
+            Info(localized("DSP preamp","Предусиление DSP"), dBField(j, "applied_preamp_db"))
+            val applied = j?.optDouble("applied_volume_linear")?.takeIf { it.isFinite() }
+            Info(localized("Software volume","Программный уровень"), applied?.let { gainLabel(it.toFloat()) } ?: "—")
             Info(localized("Underruns / clipped","Недогрузки / клиппинг"),j.field("underrun_count") + " / " + j.field("clipped_samples_count"))
-            Info(localized("Hardware volume","Громкость ЦАП"),j.field("usb_hw_volume_db") + " dB")
+            Info(localized("Hardware volume","Громкость ЦАП"),dBField(j,"usb_hw_volume_db"))
+            j?.optJSONObject("usb_diagnostics")?.let { UsbDiagnostics(it) }
+            j?.takeUnless { it.isNull("last_usb_fault") }?.optString("last_usb_fault")?.takeIf { it.isNotBlank() }?.let {
+                Info(localized("Last USB fault","Последний сбой USB"), engineReason(it))
+            }
         }
         listOfNotNull(report.issue,j?.takeUnless { it.isNull("warning") }?.getString("warning"),j?.optJSONObject("last_error")?.optString("message")).distinct().forEach {
-            Info(localized("Notice","Сообщение"),reason(it))
+            Info(localized("Notice","Сообщение"),engineReason(it))
         }
     }
 }
+private fun dBField(j: JSONObject?, key: String): String = j?.optDouble(key)?.takeIf { it.isFinite() }
+    ?.let { String.format(Locale.ROOT, "%.1f dB", it) } ?: "—"
+
+internal fun sinkLabel(sink: String): String = when (sink) {
+    "UsbUac" -> "USB Direct · UAC"
+    "OboeAAudio" -> "Oboe · AAudio"
+    "OboeOpenSLES" -> "Oboe · OpenSL ES"
+    "LegacyMedia3" -> "Media3"
+    else -> displayLabel(sink)
+}
+
+internal fun nativePcmLabel(out: JSONObject?): String? {
+    if (out == null) return null
+    val hz = out.optInt("sample_rate")
+    if (hz <= 0) return null
+    val bits = when (val format = out.field("sample_format")) {
+        "I16" -> "PCM 16"
+        "I24Packed" -> "PCM 24"
+        "I32" -> "PCM 32"
+        "F32" -> "Float 32"
+        else -> format
+    }
+    val ch = out.optInt("channels")
+    return listOfNotNull(studio.pureblack.playback.rateKhz(hz) + " kHz", bits.takeUnless { it == "—" },
+        if (ch > 0) localized("$ch ch.", "$ch кан.") else null).joinToString(" · ")
+}
+
+@Composable private fun UsbDiagnostics(d: JSONObject) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    HorizontalDivider(color=Line)
+    Info(localized("Packet errors / short","Ошибки / короткие пакеты"), d.field("packet_errors") + " / " + d.field("short_packets"))
+    TextButton(onClick={expanded=!expanded}) {
+        Text(if(expanded) localized("Hide USB details", "Скрыть детали USB") else localized("USB timing and packets", "Тайминг и пакеты USB"))
+    }
+    if (!expanded) return
+    Info(localized("Transfer errors","Ошибки передачи"), d.field("transfer_errors"))
+    Info(localized("Feedback: accepted / rejected","Обратная связь: принято / отклонено"), d.field("feedback_ok") + " / " + d.field("feedback_rejected"))
+    if(!d.isNull("feedback_min_hz") && !d.isNull("feedback_max_hz"))
+        Info(localized("Feedback range (Hz)", "Частота по обратной связи (Гц)"), d.field("feedback_min_hz") + " … " + d.field("feedback_max_hz"))
+    Info(localized("Scheduled frames","Запланировано кадров"), d.field("scheduled_frames"))
+    Info(localized("Queue / longest refill gap (µs)", "Очередь / макс. пауза подачи (мкс)"), d.field("queue_us") + " / " + d.field("max_refill_gap_us"))
+    Info(localized("Endpoint / alternate setting","Endpoint / настройка интерфейса"), d.field("endpoint") + " / " + d.field("alt_setting"))
+    Info(localized("Interval (µs)","Интервал (мкс)"), d.field("interval_us"))
+    Info(localized("Sample bits / slot bytes","Биты отсчёта / байты слота"), d.field("bits") + " / " + d.field("slot_bytes"))
+}
+
 @Composable private fun OptionMenu(label: String,selected: String,options: List<String>,select: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
