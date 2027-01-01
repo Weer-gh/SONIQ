@@ -12,6 +12,8 @@ use libusb1_sys as lu;
 use lu::constants::*;
 use std::{
     ffi::c_void,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     ptr,
     sync::{
@@ -95,27 +97,116 @@ impl Handle {
         }
         Ok(())
     }
-    fn config(&self) -> Result<Vec<u8>> {
-        let mut active = 0;
-        checked(unsafe { lu::libusb_get_configuration(self.dev, &mut active) })?;
+    fn cached_config(&self, active: i32) -> Option<Vec<u8>> {
+        // libusb itself reads descriptors from usbfs during wrap. The cached
+        // kernel copy is preferable to giving up on transient GET_DESCRIPTOR
+        // failures, but only when its configuration value exactly matches.
+        let mut f = File::from(self._fd.try_clone().ok()?);
+        f.seek(SeekFrom::Start(0)).ok()?;
+        let mut raw = Vec::new();
+        f.take(1_048_576).read_to_end(&mut raw).ok()?;
+        descriptor::cached_configuration(&raw, active)
+    }
+    fn live_config(&self, active: i32) -> Result<Vec<u8>> {
         let mut device = [0; 18];
-        self.exact(0x80, 6, 0x0100, 0, &mut device)?;
+        self.exact(0x80, 6, 0x0100, 0, &mut device)
+            .map_err(|e| e.at("device descriptor"))?;
+        let mut advertised = Vec::new();
         for idx in 0..device[17] {
             let val = 0x0200 | u16::from(idx);
             let mut head = [0; 9];
-            self.exact(0x80, 6, val, 0, &mut head)?;
+            self.exact(0x80, 6, val, 0, &mut head)
+                .map_err(|e| e.at("configuration header"))?;
+            advertised.push(head[5]);
             if i32::from(head[5]) != active {
                 continue;
             }
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
-            if len < 9 {
+            if head[0] != 9 || head[1] != 2 || len < 9 {
                 return Err(UsbError::MalformedDescriptor);
             }
             let mut d = vec![0; len];
-            self.exact(0x80, 6, val, 0, &mut d)?;
+            self.exact(0x80, 6, val, 0, &mut d)
+                .map_err(|e| e.at("configuration descriptor"))?;
+            if d[0] != 9 || d[1] != 2 || d[5] != head[5] {
+                return Err(UsbError::MalformedDescriptor);
+            }
             return Ok(d);
         }
-        Err(UsbError::Unsupported)
+        Err(UsbError::ActiveConfiguration { active, advertised })
+    }
+    fn config(&self) -> Result<Vec<u8>> {
+        // A newly attached DAC can briefly report zero/unknown configuration
+        // while Android is binding audio. Try twice more, without selecting
+        // a new configuration or issuing a device reset.
+        for attempt in 0..3 {
+            let mut active = 0;
+            let result = checked(unsafe { lu::libusb_get_configuration(self.dev, &mut active) })
+                .map_err(|e| e.at("GET_CONFIGURATION"))
+                .and_then(|_| {
+                    self.live_config(active).or_else(|error| {
+                        if matches!(error.cause(), UsbError::Permission | UsbError::Disconnected) {
+                            return Err(error);
+                        }
+                        self.cached_config(active).ok_or(error)
+                    })
+                });
+            match result {
+                Ok(config) => return Ok(config),
+                Err(error)
+                    if attempt == 2
+                        || matches!(
+                            error.cause(),
+                            UsbError::Permission | UsbError::Disconnected
+                        ) =>
+                {
+                    return Err(error)
+                }
+                _ => thread::sleep(std::time::Duration::from_millis(75)),
+            }
+        }
+        unreachable!()
+    }
+}
+// Android/Linux USBDEVFS_GET_SPEED and read-only CONNINFO_EX(24) from
+// include/uapi/linux/usbdevice_fs.h. Unlike bcdUSB/packet-size guesses,
+// both return the actual negotiated bus speed for this authorized fd.
+#[cfg(target_os = "android")]
+fn kernel_speed(fd: &OwnedFd) -> Option<i32> {
+    const GET_SPEED: u32 = ('U' as u32) << 8 | 31;
+    const CONNINFO_EX: u32 = (2 << 30) | (24 << 16) | (('U' as u32) << 8) | 32;
+    let speed = unsafe { libc::ioctl(fd.as_raw_fd(), GET_SPEED as _) };
+    if speed > 0 {
+        return Some(speed);
+    }
+    let mut words = [0_u32; 6]; // size, bus, dev, speed, and port bytes
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), CONNINFO_EX as _, words.as_mut_ptr()) };
+    (rc == 0 && words[0] >= 16).then_some(words[3] as i32)
+}
+fn bus_high_speed(speed: i32, fd: &OwnedFd) -> Result<bool> {
+    match speed {
+        LIBUSB_SPEED_FULL => Ok(false),
+        LIBUSB_SPEED_HIGH => Ok(true),
+        _ => {
+            let mut kernel = None;
+            #[cfg(target_os = "android")]
+            if speed == LIBUSB_SPEED_UNKNOWN {
+                for _ in 0..3 {
+                    kernel = kernel_speed(fd);
+                    match kernel {
+                        Some(2) => return Ok(false), // Linux USB_SPEED_FULL
+                        Some(3) => return Ok(true),  // Linux USB_SPEED_HIGH
+                        Some(n) if n != 0 => break,
+                        _ => thread::sleep(std::time::Duration::from_millis(40)),
+                    }
+                }
+            }
+            let _ = fd;
+            Err(UsbError::UnsupportedSpeed {
+                libusb: speed,
+                kernel,
+            })
+        }
     }
 }
 pub struct UsbDevice {
@@ -137,7 +228,8 @@ impl UsbDevice {
             option: 2,
             value: 0,
         }; // LIBUSB_OPTION_NO_DEVICE_DISCOVERY
-        checked(unsafe { libusb_init_context(&mut h.ctx, &opt, 1) })?;
+        checked(unsafe { libusb_init_context(&mut h.ctx, &opt, 1) })
+            .map_err(|e| e.at("libusb_init_context"))?;
         // libusb C signature takes intptr_t (fd value, NOT a pointer to fd).
         // sys 0.7 models it as *mut c_int; intptr_t and pointers have identical ABI.
         checked(unsafe {
@@ -146,34 +238,63 @@ impl UsbDevice {
                 h._fd.as_raw_fd() as isize as *mut libc::c_int,
                 &mut h.dev,
             )
-        })?;
+        })
+        .map_err(|e| e.at("libusb_wrap_sys_device"))?;
         let speed = unsafe { lu::libusb_get_device_speed(lu::libusb_get_device(h.dev)) };
-        if !matches!(speed, LIBUSB_SPEED_FULL | LIBUSB_SPEED_HIGH) {
-            return Err(UsbError::Unsupported);
-        }
-        let mut alts = descriptor::parse(&h.config()?)?;
+        let high_speed = bus_high_speed(speed, &h._fd)?;
+        let config = h.config().map_err(|e| e.at("active descriptors"))?;
+        let mut alts = descriptor::parse(&config).or_else(|error| {
+            // Some firmware returns different descriptor bytes via control
+            // transfers versus usbfs enumeration. Both remain independently
+            // validated by the original strict PCM parser.
+            if let Some(alts) = config
+                .get(5)
+                .and_then(|&id| h.cached_config(i32::from(id)))
+                .filter(|cached| cached != &config)
+                .and_then(|cached| descriptor::parse(&cached).ok())
+            {
+                return Ok(alts);
+            }
+            if error == UsbError::Unsupported {
+                Err(UsbError::NoPcmAlternates {
+                    config: config.get(5).copied().unwrap_or(0),
+                    interfaces: descriptor::interface_inventory(&config),
+                })
+            } else {
+                Err(error.at("parse audio descriptors"))
+            }
+        })?;
         // Only audio interfaces selected by the descriptors can be claimed.
         // Never reset the device or switch USB configurations.
-        checked(unsafe { lu::libusb_set_auto_detach_kernel_driver(h.dev, 1) })?;
+        checked(unsafe { lu::libusb_set_auto_detach_kernel_driver(h.dev, 1) })
+            .map_err(|e| e.at("auto-detach kernel audio driver"))?;
+        let mut clock_error = None;
         for a in &mut alts {
             if let Some(id) = a.clock {
-                if h.claim(a.ac).is_err() {
+                if let Err(e) = h.claim(a.ac) {
+                    clock_error.get_or_insert(e.at("claim AudioControl interface"));
                     continue;
                 }
                 let ix = u16::from(a.ac) | (u16::from(id) << 8);
-                a.rates = get_clock_rates(&h, ix, a.clock_writable).unwrap_or_default();
+                a.rates = match get_clock_rates(&h, ix, a.clock_writable) {
+                    Ok(rates) => rates,
+                    Err(e) => {
+                        clock_error.get_or_insert(e.at("read UAC2 clock rates"));
+                        Vec::new()
+                    }
+                };
             }
             if !a.v2 && !a.rate_control && !(a.rates.len() == 1 && a.rates[0].lo == a.rates[0].hi) {
                 a.rates.clear(); // Multiple selectable rates without an advertised rate control are ambiguous.
             }
         }
         if alts.iter().all(|a| a.rates.is_empty()) {
-            return Err(UsbError::NoRate);
+            return Err(clock_error.unwrap_or(UsbError::NoRate.at("no validated PCM clock rates")));
         }
         Ok(Self {
             h,
             alts,
-            high_speed: speed == LIBUSB_SPEED_HIGH,
+            high_speed,
         })
     }
     pub fn negotiate(&self, rate: u32, channels: u16, bits: u16) -> Result<UsbFormat> {

@@ -433,7 +433,8 @@ impl Player {
             self.parked = Some((track.visible(), pos));
             return Ok(());
         }
-        let p = Pipeline::new(
+        let visible = track.visible();
+        match Pipeline::new(
             track,
             pos,
             self.mode,
@@ -442,9 +443,27 @@ impl Player {
             self.quality,
             self.volume_mode,
             self.gain,
-        )?;
-        self.pipe = Some(p);
-        Ok(())
+        ) {
+            Ok(p) => {
+                self.pipe = Some(p);
+                Ok(())
+            }
+            Err(e)
+                if self.usb.is_some()
+                    && matches!(self.mode, OutputMode::UsbDirect | OutputMode::Auto) =>
+            {
+                // Attach/open failure is also a safety hold, not a reason to
+                // discard the source or let a stale request reach the speaker.
+                self.wanted = false;
+                self.usb_paused = true;
+                self.parked = Some((visible, pos));
+                self.view.last_usb_fault = Some(e.to_string());
+                self.view.snapshot.last_error = Some(e);
+                self.view.snapshot.state = EngineState::Error;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
     fn reopen(&mut self, pos: Option<u64>) -> Result<(), E> {
         if let Some((v, old_pos)) = &self.parked {
@@ -545,6 +564,11 @@ impl Player {
     }
     fn queue(&mut self, source: Option<Source>) -> Result<(), E> {
         if self.pipe.is_none() && self.parked.is_none() {
+            // Android can already have an in-flight prefetch when a Load fails.
+            // Do not replace the real load/open error with "No active track".
+            if self.view.snapshot.last_error.is_some() || self.usb_paused {
+                return Ok(());
+            }
             return Err(err(ErrCode::InvalidState, "No active track"));
         }
         if let Some(p) = &mut self.pipe {
@@ -785,6 +809,7 @@ impl Player {
         }
         let s = &mut v.snapshot;
         if let Some(p) = &self.pipe {
+            s.last_error = None;
             s.position_ms = p.position();
             s.duration_ms = p.visible.duration;
             let mut stages = p.dsp.stages();
@@ -843,7 +868,9 @@ impl Player {
             s.usb_hw_volume_db = None;
             s.device_supported_rates.clear();
             s.bit_perfect_status = BitPerfectStatus::Inactive(BitPerfectReason::UnverifiedRoute);
-            s.state = if v.ended {
+            s.state = if s.last_error.is_some() {
+                EngineState::Error
+            } else if v.ended {
                 EngineState::Idle
             } else {
                 EngineState::Paused

@@ -284,8 +284,17 @@ fn auto_with_failed_attached_dac_does_not_open_local_sink() {
     let failed = n.wait(|v| v.snapshot.state == EngineState::Error);
     assert!(failed.snapshot.active_sink.is_none());
     assert!(failed.snapshot.last_error.is_some());
+    assert!(failed.snapshot.source_format.is_some());
+    assert!(failed.usb_paused && failed.last_usb_fault.is_some());
+    submit(n.0, Action::Queue(Source::Path(wav.0.clone()))).unwrap();
+    n.wait(|v| {
+        v.snapshot.last_error.as_ref().map(ToString::to_string)
+            == failed.snapshot.last_error.as_ref().map(ToString::to_string)
+    });
     n.cmd(r#"{"type":"DetachUsbDevice","device_id":9}"#);
     submit(n.0, Action::Load(Source::Path(wav.0.clone()), 0, true)).unwrap();
+    n.wait(|v| v.load_sequence == 2 && v.snapshot.state == EngineState::Paused && v.usb_paused);
+    n.cmd(r#"{"type":"Play"}"#);
     n.wait(|v| {
         v.load_sequence == 2
             && v.snapshot.state == EngineState::Playing

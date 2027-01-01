@@ -48,10 +48,15 @@ fn wire(rate: u32, ch: u16) -> Result<(Arc<Clock>, Producer, Render), E> {
 #[cfg(target_os = "android")]
 fn usb_failure(stage: &str, e: crate::usb::UsbError) -> E {
     use crate::usb::UsbError::*;
-    let code = match &e {
+    let code = match e.cause() {
         Permission => ErrCode::UsbPermissionMissing,
         Disconnected => ErrCode::DeviceDisconnected,
-        Unsupported | NoRate | MalformedDescriptor => ErrCode::UsbDescriptorUnsupported,
+        Unsupported
+        | NoRate
+        | MalformedDescriptor
+        | UnsupportedSpeed { .. }
+        | ActiveConfiguration { .. }
+        | NoPcmAlternates { .. } => ErrCode::UsbDescriptorUnsupported,
         _ => ErrCode::SinkUnavailable,
     };
     err(code, format!("USB {stage}: {e}"))

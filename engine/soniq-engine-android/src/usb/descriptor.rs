@@ -429,3 +429,58 @@ pub fn clock_ranges(bytes: &[u8]) -> Result<Vec<Range>, UsbError> {
         Ok(r)
     }
 }
+
+/// Linux usbfs exposes its enumeration-time device + configuration descriptors
+/// on the same permissioned fd. Never select an unconfirmed configuration.
+pub(super) fn cached_configuration(raw: &[u8], active: i32) -> Option<Vec<u8>> {
+    if raw.len() < 18 || raw[0] != 18 || raw[1] != 1 {
+        return None;
+    }
+    let mut at = 18usize;
+    for _ in 0..raw[17] {
+        let h = raw.get(at..at.checked_add(9)?)?;
+        let n = usize::from(u16::from_le_bytes([h[2], h[3]]));
+        if h[0] != 9 || h[1] != 2 || n < 9 {
+            return None;
+        }
+        let config = raw.get(at..at.checked_add(n)?)?;
+        if i32::from(h[5]) == active {
+            return Some(config.to_vec());
+        }
+        at += n;
+    }
+    None
+}
+
+/// A short descriptor inventory for unsupported devices (no serial or personal data).
+pub(super) fn interface_inventory(config: &[u8]) -> String {
+    let mut entries = Vec::new();
+    let mut at = 0;
+    while at + 2 <= config.len() && entries.len() < 24 {
+        let n = config[at] as usize;
+        if n < 2 || at + n > config.len() {
+            break;
+        }
+        let d = &config[at..at + n];
+        match d[1] {
+            4 if n >= 9 => entries.push(format!(
+                "if{} alt{} class={:02x}/{:02x}/{:02x} ep={}",
+                d[2], d[3], d[5], d[6], d[7], d[4]
+            )),
+            5 if n >= 7 => entries.push(format!(
+                "ep={:02x} attr={:02x} max={} interval={}",
+                d[2],
+                d[3],
+                u16::from_le_bytes([d[4], d[5]]),
+                d[6]
+            )),
+            _ => (),
+        }
+        at += n;
+    }
+    if entries.is_empty() {
+        "no audio interface descriptors".into()
+    } else {
+        entries.join("; ")
+    }
+}

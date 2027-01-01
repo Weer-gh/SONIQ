@@ -286,3 +286,22 @@ fn fractional_44100_usb_clock_preserves_pcm_sequence_across_urb_boundaries() {
     assert_eq!(clock.feedback_hz(), 44_110);
     assert!((44_109..=44_111).contains(&(0..8000).map(|_| clock.frames()).sum::<usize>()));
 }
+
+#[test]
+fn cached_configuration_must_match_active_value_and_be_complete() {
+    let one = basic(true);
+    let mut two = uac2();
+    two[5] = 2;
+    let mut raw = vec![0_u8; 18];
+    raw[0] = 18;
+    raw[1] = 1;
+    raw[17] = 2;
+    raw.extend(&one);
+    raw.extend(&two);
+    assert_eq!(descriptor::cached_configuration(&raw, 1), Some(one));
+    assert_eq!(descriptor::cached_configuration(&raw, 2), Some(two.clone()));
+    assert!(descriptor::cached_configuration(&raw, 0).is_none());
+    raw.pop();
+    assert!(descriptor::cached_configuration(&raw, 2).is_none());
+    assert!(descriptor::interface_inventory(&two).contains("class=01/02/20"));
+}
